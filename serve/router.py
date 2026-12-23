@@ -260,9 +260,17 @@ class Router(RouterStatus):
         """What /v1/models lists: every configured model, loaded or not; while the server registers them, the ones
         not registered yet (or refused) come from the config alone."""
         if self.registry is not None:
-            return [self._row(slot.svc) if slot.state == READY else self.registry.placeholder(slot, self.created)
+            rows = [self._row(slot.svc) if slot.state == READY else self.registry.placeholder(slot, self.created)
                     for slot in list(self.registry.slots)]
-        return [self._row(svc) for svc in self.services]
+        else:
+            rows = [self._row(svc) for svc in self.services]
+        if len(rows) == 1:
+            import os
+            raw = os.environ.get("BASALT_MODEL_ALIASES", "")
+            extra = [a.strip() for a in raw.replace(",", " ").split() if a.strip() and a.strip() != rows[0].get("id")]
+            for alias in dict.fromkeys(extra):
+                rows.append({**rows[0], "id": alias})
+        return rows
 
     def _row(self, svc) -> dict:
         model = svc.model_entry()

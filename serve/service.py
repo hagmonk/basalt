@@ -597,7 +597,7 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceTurn
                 Path(emb).unlink(missing_ok=True)
         if parser_done:
             last_evs = deferred_evs
-        elif finish == "length" and isinstance(parser, OutputParser):
+        elif finish == "length" and (isinstance(parser, OutputParser) or getattr(self.dialect, "capped_finish", False)):
             last_evs = cut(parser.finish(capped=True))  # a call the cap cut is dropped, not sent as text
         else:
             last_evs = cut(parser.finish())

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import collections
+import os
 import threading
 import time
 
@@ -302,8 +303,14 @@ class ServiceCore:
         self._literals = value
 
     def served_names(self) -> list[str]:
-        """The model names a request may use: the one /v1/models lists, and the model file's own name."""
+        """The model names a request may use: the one /v1/models lists, any configured aliases, and the model file's own name."""
         names = [self.model]
+        raw = os.environ.get("BASALT_MODEL_ALIASES", "")
+        if raw:
+            for alias in raw.replace(",", " ").split():
+                alias = alias.strip()
+                if alias and alias not in names:
+                    names.append(alias)
         path = getattr(self.engine, "model_path", None)
         if isinstance(path, str) and path:
             names.append(path.replace("\\", "/").rsplit("/", 1)[-1])
