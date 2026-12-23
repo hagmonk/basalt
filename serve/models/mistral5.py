@@ -17,6 +17,7 @@ tokenizer orders them.
 from __future__ import annotations
 
 import json
+import math
 
 from serve import frontend
 from serve.frontend import Event, ToolCall
@@ -190,6 +191,13 @@ class Mistral5Template:
         return "".join(texts), plain, cuts[:-1]
 
 
+def _finite_number(raw: str) -> float:
+    value = float(raw)
+    if not math.isfinite(value):
+        raise ValueError("non-finite tool argument")
+    return value
+
+
 class Mistral5Parser:
     """Incremental parser of the model's text. `state` is "reasoning", "content" or "call". The model opens its thinking
     with [THINK] and closes it with [/THINK]; a call is [TOOL_CALLS]NAME[ARGS] then its arguments as one JSON object,
@@ -216,15 +224,19 @@ class Mistral5Parser:
             self.lead = False
         out.append(Event(kind, text))
 
-    def _end_call(self, out: list) -> None:
+    def _end_call(self, out: list, cut: bool = False) -> None:
         raw = "".join(self._args).strip()
         try:
-            args = json.loads(raw) if raw else {}
+            args = json.loads(raw, parse_float=_finite_number, parse_constant=_finite_number)
         except ValueError:
             args = None
         if isinstance(args, dict):
+            # A client cannot retract a streamed call if the arguments later turn out to be plain text.
+            if self.stream_tools:
+                out.append(Event("tool_start", call=self.call))
+                out.append(Event("tool_args", raw, call=self.call))
             out.append(Event("tool_call", call=ToolCall(name=self.call.name, arguments=args, id=self.call.id)))
-        else:                             # arguments that do not parse: the text as the model wrote it
+        elif not cut:                     # arguments that do not parse: the text as the model wrote it
             self._emit(out, "content", CALL + self.call.name + ARGS + raw)
         self.call, self.name_done, self._args = None, False, []
         self._in_str = self._esc = False
@@ -286,15 +298,11 @@ class Mistral5Parser:
             self.call = ToolCall(buf[:at].strip(), {})
             self.name_done = True
             self.buf = buf[at + len(ARGS):]
-            if self.stream_tools:
-                out.append(Event("tool_start", call=self.call))
             return True
         nxt = self._next_call(buf)
         piece = buf[:nxt] if nxt >= 0 else buf[:len(buf) - frontend.hold_back(buf, _CALL_HOLD)]
         if piece:
             self._args.append(piece)
-            if self.stream_tools:
-                out.append(Event("tool_args", piece, call=self.call))
         self.buf = buf[len(piece):]
         if nxt >= 0:
             self._end_call(out)
@@ -309,7 +317,7 @@ class Mistral5Parser:
             pass
         return out
 
-    def finish(self) -> list:
+    def finish(self, capped: bool = False) -> list:
         out: list = []
         while self._step(out):
             pass
@@ -317,9 +325,11 @@ class Mistral5Parser:
             if self.name_done:
                 self._args.append(self.buf)
                 self.buf = ""
-                self._end_call(out)
-            else:
+                self._end_call(out, cut=capped)
+            elif not capped:
                 self._emit(out, "content", CALL + self.buf)
+                self.buf = ""
+            else:
                 self.buf = ""
             self.state = "content"
         if self.buf:
@@ -340,6 +350,7 @@ class Mistral5(Dialect):
     in_engine_vision = True
     vision_layers_key = "mistral5.vision.block_count"
     none_effort = True                # thinking off renders as the lowest level, and the model still opens its block
+    capped_finish = True
     caps = {"supports_tool_calls": True, "supports_parallel_tool_calls": True, "supports_reasoning_effort": True,
             "supports_system_role": True, "supports_preserve_reasoning": True}
 

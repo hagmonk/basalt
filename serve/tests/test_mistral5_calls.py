@@ -2,7 +2,9 @@
 `reasoning_content`, the answer in `content`, one or several `[TOOL_CALLS]name[ARGS]{json}` calls as `tool_calls` whole and
 streamed, the tool results of a follow-up turn in the prompt, tool_choice, and the effort mapping."""
 import json
+import os
 import unittest
+import unittest.mock
 import urllib.error
 import urllib.request
 
@@ -138,6 +140,41 @@ class Replies(Base):
         self.serve(ANSWER)
         self.post({"messages": self.MSG, "tools": TOOLS, "tool_choice": "none"})
         self.assertNotIn("[AVAILABLE_TOOLS]", self.prompt())
+
+    def test_nonfinite_tool_json_falls_back_to_content(self):
+        bad = '[THINK]Checking.[/THINK][TOOL_CALLS]get_weather[ARGS]{"city": "Paris", "n": 1e400}'
+        self.serve(bad)
+        c = self.post({"messages": self.MSG, "tools": TOOLS})["choices"][0]
+        self.assertEqual(c["finish_reason"], "stop")
+        self.assertFalse(c["message"].get("tool_calls"))
+        self.assertIn("[TOOL_CALLS]get_weather[ARGS]", c["message"]["content"] or "")
+
+    def test_capped_tool_call_dropped_on_length(self):
+        # Truncated JSON with no EOS so finish_reason is length: capped_finish drops incomplete tool calls cleanly.
+        tok = Tok()
+        self.engine = MockEngine(tok, "x", max_context=8192)
+        partial = '[THINK]Ok.[/THINK][TOOL_CALLS]get_weather[ARGS]{"city": "Pa'
+        self.engine.scripts = [tok.encode(partial, parse_special=True)]
+        self.engine.script = self.engine.scripts[0]
+        dialect = Mistral5()
+        svc = Service(self.engine, tok, dialect.template(""), model_name="m5", dialect=dialect)
+        self.httpd = serve(svc, port=0)
+        self.base = f"http://127.0.0.1:{self.httpd.server_address[1]}"
+        self.tok = tok
+        self.addCleanup(self.httpd.server_close)
+        self.addCleanup(self.httpd.shutdown)
+        c = self.post({"messages": self.MSG, "tools": TOOLS, "max_tokens": len(self.engine.script)})["choices"][0]
+        self.assertEqual(c["finish_reason"], "length")
+        self.assertFalse(c["message"].get("tool_calls"))
+
+    def test_model_aliases_listed_and_routable(self):
+        with unittest.mock.patch.dict(os.environ, {"BASALT_MODEL_ALIASES": "m5-alias-a, m5-alias-b"}):
+            self.serve(ANSWER)
+            with urllib.request.urlopen(self.base + "/v1/models", timeout=20) as r:
+                models = json.loads(r.read().decode())["data"]
+            self.assertEqual([m["id"] for m in models], ["m5", "m5-alias-a", "m5-alias-b"])
+            res = self.post({"model": "m5-alias-a", "messages": self.MSG})
+            self.assertEqual(res["choices"][0]["message"]["content"], "It is 4.")
 
 
 class Effort(Base):
