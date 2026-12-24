@@ -83,7 +83,15 @@ bool Session::ensure(int64_t positions, bool& refused, std::string& err) {
         if (!m_.experts()->prompt_begin(stream_, err) || cudaStreamSynchronize(stream_) != cudaSuccess) return false;
     }
     backed_ = positions;
-    return !lent || take_back(err);
+    if (lent && !take_back(err)) return false;
+    if (m_.tp_leader()) {
+        TpHeader h{};
+        h.op = (uint8_t) TpOp::KvBack;
+        h.slot = (uint16_t) slot_id_;
+        h.pos = positions;
+        if (!m_.tp_send(h, nullptr, 0, true, &err)) return false;
+    }
+    return true;
 }
 
 // The tier's copies back where the card has room for them (they refill), its tables rebuilt.
@@ -107,6 +115,13 @@ model::Result Session::kv_back(int64_t positions) { return ensured(positions); }
 void Session::kv_trim(int64_t positions) {
     positions = std::max<int64_t>(positions, 0);
     if (positions >= backed_) return;
+    if (m_.tp_leader()) {
+        TpHeader h{};
+        h.op = (uint8_t) TpOp::KvTrim;
+        h.slot = (uint16_t) slot_id_;
+        h.pos = positions;
+        (void) m_.tp_send(h, nullptr, 0, false);
+    }
     cudaStreamSynchronize(stream_);
     pk_.trim(positions, m_.kv_pool());
     backed_ = positions;
@@ -126,7 +141,8 @@ std::string Session::kv_pool_line() const {
 // kept rows.
 size_t Session::running_bytes() const {
     const size_t conv = (size_t) g_.gdp_layers() * (g_.gdp.conv - 1) * g_.gdp.conv_cols() * 4;
-    return gs_floats_ * 4 + conv + (m_.mtp() ? (size_t) g_.n_embd * 4 : 0);
+    const size_t head = m_.tp_active() ? sizeof(uint64_t) : 0;
+    return head + gs_floats_ * 4 + conv + (m_.mtp() ? (size_t) g_.n_embd * 4 : 0);
 }
 
 model::Result Session::running_state(int64_t pos, bool save, core::RunningState& st) {
@@ -138,6 +154,20 @@ model::Result Session::running_state(int64_t pos, bool save, core::RunningState&
     } else if (model::Result r = ensured(std::max<int64_t>(backed_, std::max<int64_t>(pos, 1))); !r.ok()) {
         return r;
     }
+    if (m_.tp_active()) {
+        st.head.assign(sizeof(uint64_t), 0);
+        if (save && m_.tp_leader()) {
+            const uint64_t ckpt_id = m_.next_tp_ckpt_id();
+            std::memcpy(st.head.data(), &ckpt_id, sizeof(ckpt_id));
+            TpHeader h{};
+            h.op = (uint8_t) TpOp::SaveRunning;
+            h.slot = (uint16_t) slot_id_;
+            h.pos = pos;
+            h.key = ckpt_id;
+            if (!m_.tp_send(h, nullptr, 0, true, &err))
+                return {model::Status::Error, "mistral5 tp save_running: " + err};
+        }
+    }
     st.regions.push_back({gs_, gs_floats_ * 4});
     st.regions.push_back({gconv_, (size_t) g_.gdp_layers() * (g_.gdp.conv - 1) * g_.gdp.conv_cols() * 4});
     if (m_.mtp()) st.regions.push_back({h_last_, (size_t) g_.n_embd * 4});
@@ -145,8 +175,20 @@ model::Result Session::running_state(int64_t pos, bool save, core::RunningState&
     return {};
 }
 
-model::Result Session::running_restored(int64_t pos, const uint8_t*) {
+model::Result Session::running_restored(int64_t pos, const uint8_t* head) {
     if (pos < 0) return {model::Status::Error, "mistral5: a negative restored position"};
+    if (m_.tp_leader()) {
+        uint64_t ckpt_id = 0;
+        if (head) std::memcpy(&ckpt_id, head, sizeof(ckpt_id));
+        TpHeader h{};
+        h.op = (uint8_t) TpOp::RestoreRunning;
+        h.slot = (uint16_t) slot_id_;
+        h.pos = pos;
+        h.key = ckpt_id;
+        std::string err;
+        if (!m_.tp_send(h, nullptr, 0, true, &err))
+            return {model::Status::Error, "mistral5 tp restore_running: " + err};
+    }
     hist_.resize((size_t) std::min<int64_t>(pos, (int64_t) hist_.size()));
     win_pos_ = pos;
     win_rows_ = 0;
@@ -232,6 +274,23 @@ model::Result Session::restore_cells(const std::vector<core::ConversationKv>& kv
             return core::device_copy(cells_ + at, p, n, cudaMemcpyHostToDevice) == cudaSuccess;
         }))
         return {model::Status::Error, "mistral5: writing the cells back failed"};
+    if (m_.tp_leader()) {
+        const size_t total_b = (size_t) positions * (size_t) cs_;
+        TpHeader h{};
+        h.op = (uint8_t) TpOp::RestoreCells;
+        h.slot = (uint16_t) slot_id_;
+        h.pos = positions;
+        h.key = (uint64_t) total_b;
+        std::string err;
+        if (!m_.tp_comm().send_raw(&h, sizeof(h), err))
+            return {model::Status::Error, "mistral5 tp restore_cells header: " + err};
+        bool ok = kv[0].k.visit(0, total_b, [&](const uint8_t* p, size_t n, size_t) {
+            return m_.tp_comm().send_raw(p, n, err);
+        });
+        uint8_t ack = 0;
+        if (!ok || !m_.tp_comm().recv_raw(&ack, 1, err) || ack != 1)
+            return {model::Status::Error, "mistral5 tp restore_cells: " + (err.empty() ? "worker failed" : err)};
+    }
     return {};
 }
 

@@ -62,7 +62,7 @@ FROM nvcr.io/nvidia/cuda:${CUDA_TAG}-runtime-ubuntu24.04
 # the FFmpeg libraries are loaded at run time for video input.
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
-        ca-certificates libavcodec60 libavformat60 libavutil58 libswscale7 python3 \
+        ca-certificates ibverbs-providers libavcodec60 libavformat60 libavutil58 libibverbs1 librdmacm1 libswscale7 python3 \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /opt/basalt

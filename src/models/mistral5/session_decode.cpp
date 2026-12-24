@@ -191,6 +191,13 @@ model::Result Session::set_low_memory(bool low, int64_t& expert_slots) {
     direct_.clear();
     ds_.graphs.clear();
     ds_.direct.clear();
+    if (m_.tp_leader()) {
+        TpHeader h{};
+        h.op = (uint8_t) TpOp::SetLowMemory;
+        h.flags = low ? 1 : 0;
+        h.slot = (uint16_t) slot_id_;
+        if (!m_.tp_send(h, nullptr, 0, true, &e)) return {model::Status::Error, "mistral5 tp sleep: " + e};
+    }
     expert_slots = t->gpu_slots();
     return {};
 }

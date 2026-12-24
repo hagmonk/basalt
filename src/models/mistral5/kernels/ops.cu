@@ -190,6 +190,67 @@ __global__ void __launch_bounds__(kThreads) latent_combine_bf16_kernel(const flo
         o[i] = __bfloat16_as_ushort(__float2bfloat16_rn(vals[t] * inv * norm[i]));
 }
 
+__global__ void __launch_bounds__(kThreads) latent_sum_kernel(const float* __restrict__ e, const float* __restrict__ w,
+                                                              int k, int width, float* __restrict__ out) {
+    bk::pdl_wait();
+    const int r = blockIdx.x;
+    float* o = out + (size_t) r * width;
+    float wj[kMaxSlots];
+#pragma unroll
+    for (int j = 0; j < kMaxSlots; ++j) wj[j] = j < k ? w[(size_t) r * k + j] : 0.f;
+    for (int i = threadIdx.x; i < width; i += kThreads) {
+        float ev[kMaxSlots];
+#pragma unroll
+        for (int j = 0; j < kMaxSlots; ++j) ev[j] = j < k ? e[((size_t) r * k + j) * width + i] : 0.f;
+        float v = 0.f;
+#pragma unroll
+        for (int j = 0; j < kMaxSlots; ++j)
+            if (j < k) v += wj[j] * ev[j];
+        o[i] = v;
+    }
+}
+
+__global__ void __launch_bounds__(kThreads) latent_sum_bf16_kernel(const float* __restrict__ e, const float* __restrict__ w,
+                                                                   int k, int width, uint16_t* __restrict__ out_bf16) {
+    bk::pdl_wait();
+    const int r = blockIdx.x;
+    uint16_t* o = out_bf16 + (size_t) r * width;
+    float wj[kMaxSlots];
+#pragma unroll
+    for (int j = 0; j < kMaxSlots; ++j) wj[j] = j < k ? w[(size_t) r * k + j] : 0.f;
+    for (int i = threadIdx.x; i < width; i += kThreads) {
+        float ev[kMaxSlots];
+#pragma unroll
+        for (int j = 0; j < kMaxSlots; ++j) ev[j] = j < k ? e[((size_t) r * k + j) * width + i] : 0.f;
+        float v = 0.f;
+#pragma unroll
+        for (int j = 0; j < kMaxSlots; ++j)
+            if (j < k) v += wj[j] * ev[j];
+        o[i] = __bfloat16_as_ushort(__float2bfloat16_rn(v));
+    }
+}
+
+__global__ void __launch_bounds__(kThreads) rms_norm_bf16_rows_kernel(const uint16_t* __restrict__ x_bf16,
+                                                                      const float* __restrict__ norm, int width,
+                                                                      float eps, uint16_t* __restrict__ out_bf16) {
+    bk::pdl_wait();
+    const int r = blockIdx.x;
+    const uint16_t* xr = x_bf16 + (size_t) r * width;
+    uint16_t* o = out_bf16 + (size_t) r * width;
+    float vals[16] = {};
+    float ss = 0.f;
+    int t = 0;
+    for (int i = threadIdx.x; i < width; i += kThreads, ++t) {
+        const float v = __uint_as_float((uint32_t) xr[i] << 16);
+        vals[t] = v;
+        ss += v * v;
+    }
+    const float inv = rsqrtf(block_sum(ss) / (float) width + eps);
+    t = 0;
+    for (int i = threadIdx.x; i < width; i += kThreads, ++t)
+        o[i] = __bfloat16_as_ushort(__float2bfloat16_rn(vals[t] * inv * norm[i]));
+}
+
 __global__ void __launch_bounds__(kThreads) latent_combine_kernel(const float* __restrict__ e, const float* __restrict__ w,
                                                                    int k, int width, const float* __restrict__ norm,
                                                                    float eps, float* __restrict__ out) {
@@ -1825,6 +1886,29 @@ void latent_combine(const float* e, const float* w, int rows, int k, int width, 
     bk::launch_pdl(latent_combine_kernel, dim3(rows), dim3(kThreads), 0, (cudaStream_t) stream, e, w, k, width, norm,
         eps, out);
     check("latent_combine");
+}
+
+void latent_sum(const float* e, const float* w, int rows, int k, int width, float* out, void* stream) {
+    if (rows <= 0) return;
+    if (k > kMaxSlots) throw std::runtime_error("mistral5 latent_sum: more than 16 slots a row");
+    bk::launch_pdl(latent_sum_kernel, dim3(rows), dim3(kThreads), 0, (cudaStream_t) stream, e, w, k, width, out);
+    check("latent_sum");
+}
+
+void latent_sum_bf16(const float* e, const float* w, int rows, int k, int width, uint16_t* out_bf16, void* stream) {
+    if (rows <= 0) return;
+    if (k > kMaxSlots) throw std::runtime_error("mistral5 latent_sum_bf16: more than 16 slots a row");
+    bk::launch_pdl(latent_sum_bf16_kernel, dim3(rows), dim3(kThreads), 0, (cudaStream_t) stream, e, w, k, width, out_bf16);
+    check("latent_sum_bf16");
+}
+
+void rms_norm_bf16_rows(const uint16_t* x_bf16, const float* norm, int rows, int width, float eps, uint16_t* out_bf16,
+                        void* stream) {
+    if (rows <= 0) return;
+    if (width > 16 * kThreads) throw std::runtime_error("mistral5 rms_norm_bf16_rows: width out of range");
+    bk::launch_pdl(rms_norm_bf16_rows_kernel, dim3(rows), dim3(kThreads), 0, (cudaStream_t) stream, x_bf16, norm, width,
+                   eps, out_bf16);
+    check("rms_norm_bf16_rows");
 }
 
 void latent_combine_bf16(const float* e, const float* w, int rows, int k, int width, const float* norm, float eps,

@@ -47,6 +47,7 @@ struct ExpertTierSpec {
     struct Layer {
         int gu_type = 0, d_type = 0;
         uint64_t offset = 0, blob_bytes = 0;
+        uint64_t file_blob_bytes = 0;   ///< > 0: full-width expert blob stride in the pack file when tp_size > 1
         float clamp = 0;          ///< the SwiGLU clamp of the layer's experts (0: none)
         float gate_softcap = 0;   ///< > 0: SiTU-GLU softcap on gate (cg * tanh(g/cg) * sigmoid(g))
         float up_softcap = 0;     ///< > 0: SiTU-GLU softcap on up (cu * tanh(u/cu))
@@ -62,6 +63,8 @@ struct ExpertTierSpec {
     int n_layers = 0, n_expert = 0, top_k = 0;
     int n_embd = 0;     ///< width of an expert's input (the layer's input, or the latent a model projects it to)
     int n_ff = 0;       ///< width of an expert's hidden layer
+    int tp_size = 1;    ///< tensor-parallel world size (1: full experts, 2: neuron-sliced experts)
+    int tp_rank = 0;    ///< tensor-parallel rank in [0, tp_size)
     std::vector<Layer> layers;
     std::string path;           ///< the pack
     int fd = -1;                ///< a descriptor of it

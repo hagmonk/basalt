@@ -59,6 +59,9 @@ struct LoadItem {
     void* dev = nullptr;             ///< in memory of device `device`
     int device = 0;
     Conv conv = Conv::Copy;
+    uint32_t slice_stride = 0;       ///< > 0: per-row file byte stride for a 2D column slice (`bytes % slice_stride == 0`)
+    uint32_t slice_off = 0;          ///< byte offset inside each `slice_stride` row
+    uint32_t slice_width = 0;        ///< bytes extracted per row (`slice_off + slice_width <= slice_stride`)
     uint64_t count = kOut;           ///< bytes the bar counts for the item (0: counted elsewhere)
     const char* part = nullptr;      ///< a part of the start's total of its own, by this name (a string that outlives
                                      ///< the plan), instead of its destination's: `n-gram table`

@@ -144,7 +144,27 @@ void Session::stage_row_kv(int slot, bool mtp) {
 
 // On the leader: every row through the blocks (launches only), each segment's state its own session's.
 bool Session::batch_forward(const model::BatchView& v, std::string& err) {
+    const auto send_tp_batch = [&](TpOp op, int64_t pos_meta) -> bool {
+        if (!m_.tp_leader()) return true;
+        const size_t nseg = segs_.size();
+        const size_t seg_b = nseg * sizeof(TpBatchSeg);
+        const size_t tok_b = (size_t) v.w.rows * sizeof(int32_t);
+        std::vector<uint8_t> payload(seg_b + 2 * tok_b);
+        auto* ps = reinterpret_cast<TpBatchSeg*>(payload.data());
+        for (size_t i = 0; i < nseg; ++i)
+            ps[i] = TpBatchSeg{segs_[i].s->slot_id(), segs_[i].row0, segs_[i].rows, 0, segs_[i].pos, segs_[i].keys};
+        std::memcpy(payload.data() + seg_b, v.w.tokens.data(), tok_b);
+        std::memcpy(payload.data() + seg_b + tok_b, v.w.positions.data(), tok_b);
+        TpHeader h{};
+        h.op = (uint8_t) op;
+        h.slot = (uint16_t) slot_id_;
+        h.aux = (uint32_t) v.w.rows;
+        h.pos = pos_meta;
+        h.key = (uint64_t) nseg;
+        return m_.tp_send(h, payload.data(), payload.size(), false, &err);
+    };
     if (batch_prompt_) {
+        if (!send_tp_batch(TpOp::BatchPrompt, (int64_t) prompt_->chunk_rows())) return false;
         Work& w = prompt_->work();
         try {
             if (prefill_bf16_streams_enabled())
@@ -168,6 +188,7 @@ bool Session::batch_forward(const model::BatchView& v, std::string& err) {
         }
         return check(err);
     }
+    if (!send_tp_batch(TpOp::BatchDecode, 0)) return false;
     Work& w = m_.batch().w;
     try {
         const bk::PdlScope pdl(true, true);   // the window's kernels launch in the shadow of the ones before them

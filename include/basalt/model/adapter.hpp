@@ -566,6 +566,13 @@ public:
     /// Card `card`'s part of a several-card run once loaded (0 = the main card), for the start line after the load
     /// (model/multi_gpu.hpp gpu_parts_line): the peer's report when the model has one; empty: nothing to say.
     virtual std::string gpu_report(int card) const { return peer() ? peer()->peer_report((size_t) card) : std::string(); }
+    /// True when this process is a headless tensor-parallel worker rank (`BASALT_TP_RANK > 0`).
+    virtual bool is_tensor_worker() const { return false; }
+    /// Enters the headless tensor-parallel lockstep worker loop until the rank-0 leader exits.
+    virtual int run_tensor_worker(std::vector<std::unique_ptr<ModelSession>>& sessions) {
+        (void) sessions;
+        return 1;
+    }
 };
 
 /// A started model and its sessions.

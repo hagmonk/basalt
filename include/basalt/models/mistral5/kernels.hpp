@@ -92,6 +92,13 @@ void relu2_q8_1(const float* x, float* y, void* yq, int64_t n, float cap, void* 
 /// out[r] = rms(sum_j w[r][j] e[r * k + j]) * norm (j in slot order): the routed experts' latent sum through its norm.
 void latent_combine(const float* e, const float* w, int rows, int k, int width, const float* norm, float eps, float* out,
                     void* stream);
+/// out[r] = sum_j w[r][j] e[r * k + j] (j in slot order) without RMSNorm, for tensor-parallel all-reduce before norm.
+void latent_sum(const float* e, const float* w, int rows, int k, int width, float* out, void* stream);
+/// Same as latent_sum, storing the partial weighted sum as BF16 for fused ncclBfloat16 prefill all-reduce.
+void latent_sum_bf16(const float* e, const float* w, int rows, int k, int width, uint16_t* out_bf16, void* stream);
+/// RMSNorm of BF16 rows [rows][width] (FP32 accumulation & norm weights) directly into BF16 out_bf16 [rows][width].
+void rms_norm_bf16_rows(const uint16_t* x_bf16, const float* norm, int rows, int width, float eps, uint16_t* out_bf16,
+                        void* stream);
 /// Same as latent_combine, emitting BF16 rows directly (eliminates FP32 round-trip + separate to_bf16 pass in prefill).
 void latent_combine_bf16(const float* e, const float* w, int rows, int k, int width, const float* norm, float eps,
                          uint16_t* out_bf16, void* stream);
@@ -390,12 +397,14 @@ void relu2_bf16_to_mxfp8_lt(const uint16_t* x, int rows, int K, float cap, uint8
 void mx8_to_q4_k(const uint8_t* w, void* q4_k, int64_t rows, int64_t K, bool mse_clip, void* stream);
 void bf16_to_mx8(const uint16_t* w, uint8_t* mx8, int64_t rows, int64_t K, void* stream);
 
-void repack_mx4_down(const unsigned long long* blobs, int count, size_t off, void* stream);
+void repack_mx4_down(const unsigned long long* blobs, int count, size_t off, void* stream, int n_ff_exp = 4096);
 void zeroskip_relu2_down(const unsigned long long* grp_wt_ptr, const int32_t* grp_start, const int32_t* n_groups,
                          const int32_t* ent_dst, int cap_groups, int cap_entries, float cap,
-                         void* ex_scr, uint16_t* active_ids, int32_t* active_cnt, float* out, void* stream);
+                         void* ex_scr, uint16_t* active_ids, int32_t* active_cnt, float* out, void* stream,
+                         int n_ff_exp = 4096);
 void zeroskip_a37_moe(const unsigned long long* bp, const unsigned long long* wp,
                       const int32_t* gs, const int32_t* ng, const int32_t* ds, const int32_t* et, int np,
-                      const void* xq, void* scr, uint16_t* ids, int32_t* cnt, float* out, void* stream);
+                      const void* xq, void* scr, uint16_t* ids, int32_t* cnt, float* out, void* stream,
+                      int n_ff_exp = 4096);
 
 }  // namespace basalt::models::mistral5

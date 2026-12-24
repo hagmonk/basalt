@@ -147,9 +147,10 @@ bool batch_init(BatchScratch& b, const Geometry& g, int rows, int64_t context, i
 
 class Session final : public model::BatchSession {
 public:
-    explicit Session(Mistral5Model& m) : m_(m), g_(m.geo()) {}
+    explicit Session(Mistral5Model& m, int slot_id = 0) : m_(m), g_(m.geo()), slot_id_(slot_id) {}
     ~Session() override;
     bool init(std::string& err);
+    int slot_id() const { return slot_id_; }
 
     // session_decode.cpp
     model::Result decode_window(const model::DecodeRequest& r) override;
@@ -242,6 +243,7 @@ protected:
 
 private:
     friend class PromptPath;
+    friend class Mistral5Model;
     /// A batch window's segment: its session's rows [row0, row0 + rows) at pos, its keys' bound.
     /// sdsa's `state` for each segment's MTP cache (a batch of drafts); -1: the caller's cache `c` for every row.
     static constexpr int kMtpState = -2;
@@ -273,7 +275,7 @@ private:
     // session_forward.cpp
     void stage(Work& w, const int32_t* tokens, int rows, int64_t pos0);
     bool forward(const int32_t* tokens, int rows, int64_t pos0, int head, const float* embeds, std::string& err,
-                 bool use_vhead = false);
+                 bool use_vhead = false, const float* host_embeds = nullptr);
     bool check(std::string& err);
     void mx8(Work& w, const Mx8& m, const float* x, int rows, float* y, bool quantize = true);
     /// y [rows][ld_y] = x [rows][K] . w^T, w BF16 [n_out][K]: a window's on the BF16 GEMV, a prompt chunk's on the tensor cores.
@@ -288,6 +290,9 @@ private:
     void moe(Work& w, const MoeWeights& mw, const float* x, int rows, bool ring, float* out);
     void moe_start(Work& w, const MoeWeights& mw, const float* x, int rows, bool ring);
     void moe_finish(Work& w, const MoeWeights& mw, int rows, bool ring, float* out, const Mx8* warm = nullptr);
+    void moe_sum_only(Work& w, const MoeWeights& mw, int rows, bool ring, float* lat_partial, cudaStream_t st,
+                      const Mx8* warm = nullptr);
+    void moe_reduce_and_up(Work& w, const MoeWeights& mw, int rows, float* sh_and_lat, float* out, bool bf16_upd = false);
     void moe_route(Work& w, const MoeWeights& mw, const float* x, int rows, bool ring);
     void decode_send(Work& w, const MoeWeights& mw, int rows, bool ring);
     void decode_own(Work& w, const MoeWeights& mw, int rows);
@@ -310,8 +315,32 @@ private:
     model::Result draft_ready(int64_t pos, int& n);
     void draft_rows(int rows, int n, int64_t keys);
 
+    // tp_worker.cpp: headless rank-1 tensor-parallel lockstep handlers
+    bool tp_kv_back(int64_t positions, std::string& err);
+    void tp_kv_trim(int64_t positions);
+    bool tp_settle(int64_t pos, std::string& err);
+    bool tp_prompt_end(std::string& err);
+    void tp_set_stale(bool v) { stale_ = v; }
+    bool tp_history_flush(std::string& err);
+    bool tp_forward(const int32_t* tokens, int rows, int64_t pos0, const float* host_embeds, TpGraphMode mode,
+                    uint64_t key, std::string& err);
+    bool tp_prefill_pass(int64_t pos0, int rows, int R, int S, const int32_t* tokens, const float* embeds,
+                         bool skip_mtp, std::string& err);
+    bool tp_draft_begin(int32_t anchor, int64_t pos, int n, TpGraphMode mode, uint64_t key, std::string& err);
+    bool tp_draft_batch(Session* const* all_sessions, int total_slots, int most, int64_t most_keys,
+                        const TpDraftBatchItem* items, int count, std::string& err);
+    bool tp_batch_decode(Session* const* all_sessions, int total_slots, int total_rows, const TpBatchSeg* segs,
+                         int seg_count, const int32_t* tokens, const int32_t* positions, std::string& err);
+    bool tp_batch_prompt(Session* const* all_sessions, int total_slots, int total_rows, int chunk_rows,
+                         const TpBatchSeg* segs, int seg_count, const int32_t* tokens, const int32_t* positions,
+                         std::string& err);
+    bool tp_save_running(int64_t pos, std::vector<uint8_t>& out, std::string& err);
+    bool tp_restore_running(int64_t pos, const std::vector<uint8_t>& in, std::string& err);
+    bool tp_restore_cells(int64_t positions, const uint8_t* data, size_t bytes, std::string& err);
+
     Mistral5Model& m_;
     const Geometry& g_;
+    int slot_id_ = 0;
     cudaStream_t stream_ = nullptr;
     // a window's routed experts run beside the block's mixer and shared expert: forked to side_ after the block's
     // reads, joined before their merge

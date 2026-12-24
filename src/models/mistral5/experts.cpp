@@ -388,7 +388,7 @@ std::unique_ptr<TierExperts> TierExperts::make(const Mistral5Model& m, core::Exp
         if (err.empty()) err = "mistral5: cannot write the expert tables";
         return nullptr;
     }
-    if (p.all_on_card && g.n_latent == 768 && g.n_ff_exp == 4096) {
+    if (p.all_on_card && g.n_latent == 768 && (g.n_ff_exp == 4096 || g.n_ff_exp == 2048)) {
         int dev = 0;
         cudaDeviceProp prop{};
         const bool is_sm121 = cudaGetDevice(&dev) == cudaSuccess && cudaGetDeviceProperties(&prop, dev) == cudaSuccess &&
@@ -405,13 +405,14 @@ std::unique_ptr<TierExperts> TierExperts::make(const Mistral5Model& m, core::Exp
                 return nullptr;
             }
             try {
-                repack_mx4_down(p.d_tab, (int) tab_n, p.layout.down_off, nullptr);
+                repack_mx4_down(p.d_tab, (int) tab_n, p.layout.down_off, nullptr, g.n_ff_exp);
             } catch (const std::exception& e) {
                 err = std::string("mistral5: cannot repack MXFP4 down: ") + e.what();
                 return nullptr;
             }
             p.zs_mode = 3;
-            basalt::log::info("basalt mistral5", "MISTRAL5_ZEROSKIP_DOWN=mx4: shared %zu down matrices in place", tab_n);
+            basalt::log::info("basalt mistral5", "MISTRAL5_ZEROSKIP_DOWN=mx4: shared %zu down matrices (n_ff_exp=%d) in place",
+                              tab_n, g.n_ff_exp);
         }
     }
     // the hand-off stays up even with every expert on the card: SLEEP gives the card's copies back

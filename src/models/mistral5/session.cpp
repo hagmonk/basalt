@@ -35,7 +35,10 @@ void lay_work(Work& w, const Geometry& g, int R, int64_t context, A&& a, bool ba
     auto f = [&](int64_t n) { return (float*) a((size_t) n * 4); };
     w.R = R;
     w.streams = f((int64_t) R * kStreams * E);
-    w.xa = f(R * E), w.xr = f(R * E), w.xf = f(R * E), w.upd = f(R * E), w.routed = f(R * E), w.hn = f(R * E);
+    // Reserve R * (E + n_latent) floats for w.upd (and at least R * (E + n_latent) BF16s in w.xa for MISTRAL5_STREAM_K2)
+    // so TP=2 can pack [shared_expert (E) | routed_lat_sum (n_latent)] into one contiguous all-reduce buffer.
+    const int64_t xa_floats = std::max<int64_t>((int64_t) R * E, ((int64_t) R * (E + g.n_latent) + 1) / 2);
+    w.xa = f(xa_floats), w.xr = f(R * E), w.xf = f(R * E), w.upd = f(R * (E + g.n_latent)), w.routed = f(R * E), w.hn = f(R * E);
     // In a prompt the routed experts finish before the mixer starts, and the shared MLP
     // follows it on the same stream. A decode window can run the two streams concurrently.
     const bool chunk = R > kRows && !batch;
@@ -397,6 +400,13 @@ int64_t Session::keys_of(int64_t last) const {
 // block's caches of the positions whose next token is now known.
 bool Session::settle(int64_t pos, std::string& err) {
     if (pos == 0) {   // a new conversation
+        if (m_.tp_leader()) {
+            TpHeader h{};
+            h.op = (uint8_t) TpOp::Settle;
+            h.slot = (uint16_t) slot_id_;
+            h.pos = 0;
+            if (!m_.tp_send(h, nullptr, 0, false, &err)) return false;
+        }
         win_rows_ = 0;
         mtp_next_ = 0;
         cudaMemsetAsync(gs_, 0, gs_floats_ * 4, stream_);
@@ -415,6 +425,13 @@ bool Session::settle(int64_t pos, std::string& err) {
     if (kept < 1 || kept > win_rows_) {
         err = "position " + std::to_string((long long) pos) + " is not reachable from the last window";
         return false;
+    }
+    if (m_.tp_leader()) {
+        TpHeader h{};
+        h.op = (uint8_t) TpOp::Settle;
+        h.slot = (uint16_t) slot_id_;
+        h.pos = pos;
+        if (!m_.tp_send(h, nullptr, 0, false, &err)) return false;
     }
     const int n = (int) kept;
     m_.experts()->settle_rows(win_row0_, n);
@@ -465,8 +482,8 @@ bool Session::settle(int64_t pos, std::string& err) {
     return true;
 }
 
-std::unique_ptr<model::ModelSession> make_session(Mistral5Model& model, std::string& err) {
-    auto s = std::make_unique<Session>(model);
+std::unique_ptr<model::ModelSession> make_session(Mistral5Model& model, std::string& err, int slot_id) {
+    auto s = std::make_unique<Session>(model, slot_id);
     if (!s->init(err)) return nullptr;
     return s;
 }
