@@ -148,8 +148,8 @@ std::string build_synthetic_pack() {
         pb.add_f32(b + "moe_router_bias", N_EXP, -0.05f, 0.05f);
         pb.add_f32(b + "moe_lat_norm", LT, 0.9f, 1.1f);
         pb.add_bf16(b + "moe_router", N_EXP, E, 0.08f);
-        pb.add_bf16(b + "moe_lat_down", LT, E, 0.05f);
-        pb.add_bf16(b + "moe_lat_up", E, LT, 0.05f);
+        pb.add_bf16(b + "moe_lat_down", LT, E, 0.25f);
+        pb.add_bf16(b + "moe_lat_up", E, LT, 0.25f);
         pb.add_mx8(b + "shexp_up", SHEXP_FF, E);
         pb.add_mx8(b + "shexp_down", E, SHEXP_FF);
     };
@@ -755,7 +755,7 @@ int main(int argc, char** argv) {
         const std::string mode = argv[2];
         if (mode == "algebraic")
             return run_parity_pass(argv[0], argv[3], "algebraic_mxfp8", 1.5e-2f, 0.9998, true);
-        return run_parity_pass(argv[0], argv[3], "sm121_w4a4_bf16upd", 5.0e-2f, 0.9985, false);
+        return run_parity_pass(argv[0], argv[3], "sm121_w4a4_bf16upd", 2.5e-2f, 0.9994, true);
     }
 
     int n_dev = 0;
@@ -789,6 +789,7 @@ int main(int argc, char** argv) {
                 ::setenv("MISTRAL5_PREFILL_LT", "0", 1);
                 ::setenv("MISTRAL5_PREFILL_BF16_UPD", "0", 1);
                 ::setenv("MISTRAL5_PREFILL_W4A4", "0", 1);
+                ::setenv("MISTRAL5_REPACK_UP", "0", 1);
                 ::setenv("MISTRAL5_PREFILL_NV4", "0", 1);
                 ::setenv("MISTRAL5_PROMPT_BF16_STREAMS", "0", 1);
                 ::setenv("MISTRAL5_EX_ROWS_BF16", "0", 1);

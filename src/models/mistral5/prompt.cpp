@@ -540,6 +540,7 @@ bool PromptPath::begin_exact(cudaStream_t st, int chunk_rows, int passes, std::s
     bk::NativeExpertLayout L = bk::native_expert_layout(kTypeMxfp4, kTypeMxfp4, g.n_latent, g.n_ff_exp);
     bk::native_expert_gateless(L, g.clamp);
     eb_.neuron_major = m_.experts()->zeroskip_mode() == 3;
+    eb_.up_neuron_major = m_.experts()->up_neuron_major();
     ram_.assign((size_t) NL, {});
     std::vector<const void*> up((size_t) NL * NE), dn((size_t) NL * NE);
     for (int l = 0; l < NL; ++l) {
