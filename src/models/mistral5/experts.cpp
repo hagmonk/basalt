@@ -389,7 +389,7 @@ std::unique_ptr<TierExperts> TierExperts::make(const Mistral5Model& m, core::Exp
         if (err.empty()) err = "mistral5: cannot write the expert tables";
         return nullptr;
     }
-    if (p.all_on_card && g.n_latent == 768 && g.n_ff_exp == 4096) {
+    if (p.all_on_card && g.n_latent == 768 && (g.n_ff_exp == 4096 || g.n_ff_exp == 2048)) {
         int dev = 0;
         cudaDeviceProp prop{};
         const bool is_sm121 = cudaGetDevice(&dev) == cudaSuccess && cudaGetDeviceProperties(&prop, dev) == cudaSuccess &&
@@ -406,19 +406,21 @@ std::unique_ptr<TierExperts> TierExperts::make(const Mistral5Model& m, core::Exp
                 return nullptr;
             }
             try {
-                repack_mx4_down(p.d_tab, (int) tab_n, p.layout.down_off, nullptr);
+                repack_mx4_down(p.d_tab, (int) tab_n, p.layout.down_off, nullptr, g.n_ff_exp);
             } catch (const std::exception& e) {
                 err = std::string("mistral5: cannot repack MXFP4 down: ") + e.what();
                 return nullptr;
             }
             p.zs_mode = 3;
-            basalt::log::info("basalt mistral5", "MISTRAL5_ZEROSKIP_DOWN=mx4: shared %zu down matrices in place", tab_n);
+            basalt::log::info("basalt mistral5", "MISTRAL5_ZEROSKIP_DOWN=mx4: shared %zu down matrices (n_ff_exp=%d) in place",
+                              tab_n, g.n_ff_exp);
             const char* ue = std::getenv("MISTRAL5_REPACK_UP");
             if (!ue || ue[0] != '0') {
                 try {
-                    repack_mx4_up(p.d_tab, (int) tab_n, 0, nullptr);
+                    repack_mx4_up(p.d_tab, (int) tab_n, 0, nullptr, g.n_ff_exp);
                     p.up_nm = true;
-                    basalt::log::info("basalt mistral5", "MISTRAL5_REPACK_UP=1: repacked %zu up matrices in place", tab_n);
+                    basalt::log::info("basalt mistral5", "MISTRAL5_REPACK_UP=1: repacked %zu up matrices (n_ff_exp=%d) in place",
+                                      tab_n, g.n_ff_exp);
                 } catch (const std::exception& e) {
                     err = std::string("mistral5: cannot repack MXFP4 up: ") + e.what();
                     return nullptr;

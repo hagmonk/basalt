@@ -70,6 +70,8 @@ public:
     /// staging open and the experts' tables are written. Nothing when already begun with buffers that wide.
     /// On a memory shortage, restore the tier and set windows for the rest of this read.
     bool begin(cudaStream_t st, int rows, bool& windows, std::string& err);
+    /// Tensor-parallel worker mirror of begin(): opens the exact (chunk_rows, passes) geometry chosen by rank 0.
+    bool begin_exact(cudaStream_t st, int chunk_rows, int passes, std::string& err);
     /// The rows a chunk of the open buffers takes.
     int chunk_rows() const { return rows_; }
     /// A pass: up to pass_cap() chunks of chunk_rows() rows, each with its own streams and rows (use), run block by
@@ -112,6 +114,7 @@ public:
     void bf16(const uint16_t* w, int64_t n_out, int64_t K, const float* x, int rows, float* y, int64_t ld_y, cudaStream_t st);
     /// Same as bf16, using BF16 rows already written into xb_buf().
     void bf16_preq(const uint16_t* w, int64_t n_out, int64_t K, int rows, float* y, int64_t ld_y, cudaStream_t st);
+    void bf16_preq_bf16(const uint16_t* w, int64_t n_out, int64_t K, int rows, uint16_t* y, int64_t ld_y, cudaStream_t st);
     uint8_t* xq_codes() const { return static_cast<uint8_t*>(xq_); }
     uint8_t* xq_scales(int rows, int cols) const {
         return static_cast<uint8_t*>(xq_) + (((size_t) rows * (size_t) cols + 15) & ~(size_t) 15);

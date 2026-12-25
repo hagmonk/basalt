@@ -28,9 +28,8 @@ bool Session::batch_captured() const {
                cudaDeviceGetAttribute(&min, cudaDevAttrComputeCapabilityMinor, d) == cudaSuccess &&
                maj == 12 && min == 1;
     }();
-    // Capture only uniform 1-row batch steps (c>=5 steady state / spec=0) where compositions repeat
-    // hundreds of times; variable draft-length mixes at c=2..4 churn graph captures.
-    return on && batch_capture_ok_ && m_.experts()->all_on_card();
+    // On TP=2, lockstep graph capture/replay is coordinated inside batch_forward()/tp_batch_decode().
+    return on && !m_.tp_active() && batch_capture_ok_ && m_.experts()->all_on_card();
 }
 
 void Session::batch_reserve_begin() {
@@ -40,12 +39,29 @@ void Session::batch_reserve_begin() {
     b.hist.cap = std::min(kHistoryRows, b.w.R);
     b.hist.items.clear(), b.hist.tok.clear(), b.hist.pos.clear();
     b.hist.rows = 0;
+    if (m_.tp_leader()) {
+        TpHeader hh{};
+        hh.op = (uint8_t) TpOp::HistoryBegin;
+        hh.aux = (uint32_t) b.hist.cap;
+        std::string herr;
+        (void) m_.tp_send(hh, nullptr, 0, false, &herr);
+    }
 }
 
 bool Session::batch_reserve_end(bool ok, std::string& err) {
     if (!m_.mtp()) return ok;
     BatchScratch& b = m_.batch();
     b.hist.on = false;
+    if (m_.tp_leader()) {
+        TpHeader hf{};
+        hf.op = (uint8_t) TpOp::HistoryFlush;
+        hf.flags = ok ? 0u : 1u;
+        std::string herr;
+        if (!m_.tp_send(hf, nullptr, 0, false, &herr)) {
+            if (err.empty()) err = "mistral5 tp history_flush: " + herr;
+            ok = false;
+        }
+    }
     if (!ok) {
         b.hist.items.clear(), b.hist.tok.clear(), b.hist.pos.clear();
         b.hist.rows = 0;
@@ -145,7 +161,7 @@ bool Session::batch_stage(const model::BatchView& v, model::GraphLru<core::Captu
     batch_capture_ok_ = all_uniform && (rows0 == 1 || rows0 == 2);
     b.vhead = any_head_ &&
               vhead_batch_eligible(m_.head_vproxy() != nullptr, m_.vhead_ws() != nullptr,
-                                   bk::mx_vhead_supported((int) g_.n_embd, (int) g_.n_vocab, v.w.rows), bslots, v.n);
+                                   bk::mx_vhead_supported((int) g_.n_embd, (int) m_.head().rows, v.w.rows), bslots, v.n);
     key.push_back(any_head_ ? (b.vhead ? 2u : 1u) : 0u);
     key.push_back(m_.experts()->all_on_card() ? 1u : 0u);
     const int slot = (int) (b.stage_n++ % kStage);
@@ -188,7 +204,7 @@ void Session::stage_row_kv(int slot, bool mtp) {
         } else {
             t.normalize_gconv();
             t.gconv_inplace_ = false;
-            const bool need_rec = segs_[i].rows > 1;
+            const bool need_rec = segs_[i].rows > 1 || !mega_inplace;
             gs[i] = GdpSeg{t.gconv_, t.rec_in_, need_rec ? t.rec_conv_ : nullptr, need_rec ? t.rec_ab_ : nullptr,
                            t.gs_, t.gs_win_, segs_[i].row0, segs_[i].rows, 0};
         }
@@ -198,7 +214,29 @@ void Session::stage_row_kv(int slot, bool mtp) {
 
 // On the leader: every row through the blocks (launches only), each segment's state its own session's.
 bool Session::batch_forward(const model::BatchView& v, std::string& err) {
+    const auto send_tp_batch = [&](TpOp op, int64_t pos_meta, uint8_t flags = 0) -> bool {
+        if (!m_.tp_leader()) return true;
+        const size_t nseg = segs_.size();
+        const size_t seg_b = nseg * sizeof(TpBatchSeg);
+        const size_t tok_b = (size_t) v.w.rows * sizeof(int32_t);
+        std::vector<uint8_t> payload(seg_b + 2 * tok_b);
+        auto* ps = reinterpret_cast<TpBatchSeg*>(payload.data());
+        for (size_t i = 0; i < nseg; ++i)
+            ps[i] = TpBatchSeg{segs_[i].s->slot_id(), segs_[i].row0, segs_[i].rows,
+                               i < (size_t) v.n ? v.head[i] : 0, segs_[i].pos, segs_[i].keys};
+        std::memcpy(payload.data() + seg_b, v.w.tokens.data(), tok_b);
+        std::memcpy(payload.data() + seg_b + tok_b, v.w.positions.data(), tok_b);
+        TpHeader h{};
+        h.op = (uint8_t) op;
+        h.flags = flags;
+        h.slot = (uint16_t) slot_id_;
+        h.aux = (uint32_t) v.w.rows;
+        h.pos = pos_meta;
+        h.key = (uint64_t) nseg;
+        return m_.tp_send(h, payload.data(), payload.size(), false, &err);
+    };
     if (batch_prompt_) {
+        if (!send_tp_batch(TpOp::BatchPrompt, (int64_t) prompt_->chunk_rows())) return false;
         Work& w = prompt_->work();
         try {
             if (prefill_bf16_streams_enabled())
@@ -214,7 +252,7 @@ bool Session::batch_forward(const model::BatchView& v, std::string& err) {
                 Session* s = static_cast<Session*>(v.ss[i]);
                 const Seg& sg = segs_[(size_t) i];
                 const float* hx = w.hn + (size_t) (sg.row0 + sg.rows - h) * E;
-                mx8(m_.batch().w, m_.head(), hx, h, s->logits_, true);
+                run_head(m_.batch().w, hx, h, s->logits_, false);
             }
         } catch (const std::exception& e) {
             err = e.what();
@@ -222,11 +260,58 @@ bool Session::batch_forward(const model::BatchView& v, std::string& err) {
         }
         return check(err);
     }
-    Work& w = m_.batch().w;
+    BatchScratch& b = m_.batch();
+    TpGraphMode gmode = TpGraphMode::Direct;
+    uint64_t gid = 0;
+    static const bool tp_batch_graph_on = [] {
+        if (const char* e = std::getenv("MISTRAL5_BATCH_GRAPH")) return e[0] != '0';
+        int d = 0, maj = 0, min = 0;
+        return cudaGetDevice(&d) == cudaSuccess &&
+               cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, d) == cudaSuccess &&
+               cudaDeviceGetAttribute(&min, cudaDevAttrComputeCapabilityMinor, d) == cudaSuccess &&
+               maj == 12 && min == 1;
+    }();
+    if (m_.tp_active() && tp_batch_graph_on && m_.tp_graph_ok() && batch_capture_ok_ && m_.experts()->all_on_card()) {
+        constexpr size_t kMaxTpBatchGraphs = 32;
+        std::vector<uint64_t> gkey;
+        gkey.reserve(2 + segs_.size() * 4);
+        gkey.push_back((uint64_t) v.w.rows);
+        gkey.push_back(any_head_ ? (b.vhead ? 2u : 1u) : 0u);
+        for (const Seg& sg : segs_) {
+            gkey.push_back((uint64_t) sg.s->slot_id());
+            gkey.push_back((uint64_t) sg.row0);
+            gkey.push_back((uint64_t) sg.rows);
+            gkey.push_back((uint64_t) sg.keys);
+        }
+        if (const auto it = b.tp_graph_ids.find(gkey); it != b.tp_graph_ids.end()) {
+            gmode = TpGraphMode::Replay;
+            gid = it->second;
+        } else if (b.tp_direct.insert(gkey).second || b.tp_graphs.size() >= kMaxTpBatchGraphs) {
+            gmode = TpGraphMode::Direct;
+        } else {
+            gmode = TpGraphMode::CaptureAndLaunch;
+            gid = b.next_tp_graph_id++;
+            b.tp_graph_ids.emplace(std::move(gkey), gid);
+        }
+    }
+    const uint8_t bflags = (uint8_t) (((uint8_t) gmode & 0x03u) | (any_head_ ? 0x04u : 0u) | (b.vhead ? 0x08u : 0u));
+    if (!send_tp_batch(TpOp::BatchDecode, (int64_t) gid, bflags)) return false;
+    Work& w = b.w;
     try {
         const bk::PdlScope pdl(true, true);   // the window's kernels launch in the shadow of the ones before them
-        embed_streams(m_.embedding(), w.io, v.w.rows, g_.n_embd, w.streams, stream_);
-        body(w, v.w.rows, any_head_ ? v.w.rows : 0, 0, true, -1, m_.batch().vhead);
+        if (gmode == TpGraphMode::Replay) {
+            if (!b.tp_graphs.at(gid).launch(stream_, err)) return false;
+        } else if (gmode == TpGraphMode::Direct) {
+            embed_streams(m_.embedding(), w.io, v.w.rows, g_.n_embd, w.streams, stream_);
+            body(w, v.w.rows, any_head_ ? v.w.rows : 0, 0, true, -1, b.vhead);
+        } else {
+            core::CapturedGraph gr;
+            if (!gr.begin(stream_, err)) return false;
+            embed_streams(m_.embedding(), w.io, v.w.rows, g_.n_embd, w.streams, stream_);
+            body(w, v.w.rows, any_head_ ? v.w.rows : 0, 0, true, -1, b.vhead);
+            if (!gr.end(stream_, err) || !gr.launch(stream_, err)) return false;
+            b.tp_graphs.emplace(gid, std::move(gr));
+        }
     } catch (const std::exception& e) {
         err = e.what();
         return false;
