@@ -47,7 +47,6 @@ struct ExpertTierSpec {
     struct Layer {
         int gu_type = 0, d_type = 0;
         uint64_t offset = 0, blob_bytes = 0;
-        uint64_t file_blob_bytes = 0;   ///< > 0: full-width expert blob stride in the pack file when tp_size > 1
         float clamp = 0;          ///< the SwiGLU clamp of the layer's experts (0: none)
         float gate_softcap = 0;   ///< > 0: SiTU-GLU softcap on gate (cg * tanh(g/cg) * sigmoid(g))
         float up_softcap = 0;     ///< > 0: SiTU-GLU softcap on up (cu * tanh(u/cu))
@@ -56,6 +55,7 @@ struct ExpertTierSpec {
         /// v8: optional per-expert types, relative offsets inside the layer, and exact blob sizes. Empty for uniform.
         std::vector<int> expert_gu_type{}, expert_up_type{}, expert_d_type{};
         std::vector<uint64_t> expert_offset{}, expert_bytes{};
+        uint64_t file_blob_bytes = 0;   ///< > 0: full-width expert blob stride in the pack file when tp_size > 1
         bool has_per_expert() const { return !expert_bytes.empty(); }
     };
     std::string area;   ///< log area, "basalt <model>"

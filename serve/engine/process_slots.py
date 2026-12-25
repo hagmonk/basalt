@@ -183,16 +183,30 @@ class EngineSlots:
     def _take_control(self, cancel, plen: int, after_epoch: int | None = None):
         """Wait for the control lines, yielding None heartbeats; False when cancelled. `after_epoch`: this read gave
         way. Requests under half its length pass it; longer ones wait for it, so long reads do not take turns."""
-        entry = [plen, int(after_epoch is not None)]
+        entry = [plen, int(after_epoch is not None), after_epoch]
 
         def shorter() -> bool:      # a much shorter request waits (slot_cv held)
             return any(e is not entry and e[0] * 2 <= plen for e in self.wait_lens)
 
         def gave_way() -> bool:     # a read this request may not pass waits (slot_cv held)
             return not entry[1] and any(e[1] and e[0] < plen * 2 for e in self.wait_lens)
+
+        def earlier() -> bool:      # FIFO among comparable-length eligible waiters (prevents lock-race inversion)
+            for e in self.wait_lens:
+                if e is entry:
+                    return False
+                if entry[1] and not e[1]:
+                    continue        # a resuming read that gave way finishes before fresh comparable reads
+                if entry[0] * 2 <= e[0]:
+                    continue        # this request is much shorter and may pass e
+                if e[2] is not None and self.ctl_epoch <= e[2] and any(x is not e and x[0] * 2 <= e[0] for x in self.wait_lens):
+                    continue        # e is currently yielding for a shorter request
+                return True
+            return False
         with self.slot_cv:
             self.waiting += 1
             self.wait_lens.append(entry)
+            self.slot_cv.notify_all()
         beat = time.monotonic()
         acquired = False
         try:
@@ -201,11 +215,11 @@ class EngineSlots:
                     # engine gone and not restarting: end now rather than wait for lines nobody will answer
                     raise EngineDied("the engine stopped while this request waited; it was not sent")
                 with self.slot_cv:
-                    turn = after_epoch is None or self.ctl_epoch > after_epoch or not shorter()
+                    turn = (after_epoch is None or self.ctl_epoch > after_epoch or not shorter()) and not earlier()
                 if turn and self.ctl.acquire(timeout=0.5):
                     # a much shorter waiting request goes first: a decoder asking again is not held behind long reads
                     with self.slot_cv:
-                        behind = shorter() or gave_way()
+                        behind = shorter() or gave_way() or earlier()
                     if self.alive() and not behind:
                         acquired = True
                         break

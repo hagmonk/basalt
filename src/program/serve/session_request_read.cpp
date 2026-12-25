@@ -498,7 +498,6 @@ Flow SessionRequest::complete_begin() {
 // Positions at..to as decode windows of up to `fw` rows, every row a prompt token: the rows a batch slot reads for the
 // same prompt (BSlot::pend), so the cells are the same either way.
 Flow SessionRequest::read_windows(int64_t to, int fw) {
-    int32_t pick = 0;
     basalt::model::ModelSession* s = &rt_.session();
     // Return any open prompt-path cache loan before running verifier windows (mirrors slot_read's read_window path),
     // so folded prompt tail tokens run with the full resident expert cache instead of spilling to the doorbell graph.
@@ -511,7 +510,7 @@ Flow SessionRequest::read_windows(int64_t to, int fw) {
         d.tokens = ids32.data() + at;
         d.n_tokens = keep;
         d.pos = at;
-        d.next_token = &pick;
+        d.next_token = nullptr;
         mark_first_phase(FirstTokenTiming::Other);
         basalt::model::Result r = s->decode_window(d);
         mark_first_phase(FirstTokenTiming::Windows);

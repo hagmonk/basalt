@@ -87,12 +87,28 @@ public:
         const cudaStream_t st = batch_stream();
         // every session readies first (what each queues on its own stream runs side by side), then the shared scratch and
         // the caches are the leader's stream's: whatever another session queued has run
+        batch_reserve_begin();
+        bool reserve_open = true;
+        struct ReserveEnd {
+            BatchSession& s;
+            bool& open;
+            ~ReserveEnd() {
+                if (open) {
+                    std::string ignored;
+                    s.batch_reserve_end(false, ignored);
+                }
+            }
+        } reserve_end{*this, reserve_open};
         for (int i = 0; i < n; ++i)
             if (!ss[(size_t) i]->batch_reserve(reqs[i], err)) return {Status::Refused, who + ": " + err};
         for (int i = 1; i < n; ++i) {
+            cudaStream_t s_st = ss[(size_t) i]->batch_stream();
+            if (s_st == st) continue;
             core::window_clock::Timer t(core::window_clock::Part::gpu_wait);   // one per sync, not the loop
-            if (cudaStreamSynchronize(ss[(size_t) i]->batch_stream()) != cudaSuccess) return {Status::Error, who + ": a session's stream failed"};
+            if (cudaStreamSynchronize(s_st) != cudaSuccess) return {Status::Error, who + ": a session's stream failed"};
         }
+        reserve_open = false;
+        if (!batch_reserve_end(true, err)) return {Status::Error, who + ": " + err};
         std::vector<int> head((size_t) n, 0);
         for (int i = 0; i < n; ++i) {
             const DecodeRequest& r = reqs[i];
@@ -309,6 +325,8 @@ protected:
     /// a window (the last window's commit); every session's runs before the driver waits on any (false: the batch is
     /// refused).
     virtual bool batch_reserve(const DecodeRequest& r, std::string& err) = 0;
+    virtual void batch_reserve_begin() {}
+    virtual bool batch_reserve_end(bool ok, std::string& /*err*/) { return ok; }
     /// On the leader: every row's token and position to the card, outside the graph (v.w.tokens, v.w.positions). `key`
     /// takes whatever else the forward's launches depend on (a launch bound); the driver adds the composition.
     virtual bool batch_stage(const BatchView& v, GraphLru<core::CapturedGraph>::Key& key, std::string& err) = 0;

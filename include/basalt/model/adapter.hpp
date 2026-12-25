@@ -234,6 +234,9 @@ public:
     /// row each when `rows` holds them): the planner trims draft rows down to it, so a round never captures. `rows` itself:
     /// every row count is captured ahead, or captures on first use.
     virtual int window_rows_class(int rows) const { return rows; }
+    /// Minimum neural drafts before hybrid drafter -> SuffixDrafter tail continuation is attempted (default 4; models
+    /// with 3-step MTP drafters and 8-row windows return 3).
+    virtual int min_lookup_extend_drafts() const { return 4; }
     /// False: the draft policies price a window's rows by a fixed model, not by the wall-clock time rounds took, so the window
     /// widths a request runs (and with them everything counted in windows) do not vary with timing. True: measured.
     virtual bool timed_windows() const { return true; }

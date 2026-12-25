@@ -39,6 +39,7 @@ struct TierExperts::Impl {
     unsigned long long* d_tab = nullptr;   // [layer][n_expert] card addresses, then [layer][n_expert] the drafter's ring table
     unsigned long long* h_tab = nullptr;   // (0 for an expert the second card holds: the only ones its doorbell takes)
     int zs_mode = 0;                       // 0 = off, 3 = in-place neuron-major MXFP4 W_down
+    bool up_nm = false;                    // in-place neuron-major MXFP4 W_up
     unsigned long long* d_wt_tab = nullptr;// [n_layers][n_expert] device addresses of repacked W_down matrices
     std::vector<uint8_t> on_card;        // [layer * n_expert + e]
     std::vector<uint8_t> on_peer;        // [layer * n_expert + e] held by the layer's second card
@@ -413,6 +414,18 @@ std::unique_ptr<TierExperts> TierExperts::make(const Mistral5Model& m, core::Exp
             p.zs_mode = 3;
             basalt::log::info("basalt mistral5", "MISTRAL5_ZEROSKIP_DOWN=mx4: shared %zu down matrices (n_ff_exp=%d) in place",
                               tab_n, g.n_ff_exp);
+            const char* ue = std::getenv("MISTRAL5_REPACK_UP");
+            if (!ue || ue[0] != '0') {
+                try {
+                    repack_mx4_up(p.d_tab, (int) tab_n, 0, nullptr, g.n_ff_exp);
+                    p.up_nm = true;
+                    basalt::log::info("basalt mistral5", "MISTRAL5_REPACK_UP=1: repacked %zu up matrices (n_ff_exp=%d) in place",
+                                      tab_n, g.n_ff_exp);
+                } catch (const std::exception& e) {
+                    err = std::string("mistral5: cannot repack MXFP4 up: ") + e.what();
+                    return nullptr;
+                }
+            }
         }
     }
     // the hand-off stays up even with every expert on the card: SLEEP gives the card's copies back
@@ -433,6 +446,7 @@ bool TierExperts::off_card() const { return impl_->off && !impl_->all_on_card; }
 bool TierExperts::all_on_card() const { return impl_->all_on_card; }
 const unsigned long long* TierExperts::tab(int l) const { return impl_->d_tab + (size_t) l * impl_->n_expert; }
 int TierExperts::zeroskip_mode() const { return impl_->zs_mode; }
+bool TierExperts::up_neuron_major() const { return impl_->up_nm; }
 const unsigned long long* TierExperts::wt_tab(int l) const { return impl_->d_wt_tab + (size_t) l * impl_->n_expert; }
 
 bool TierExperts::begin_window(cudaStream_t stream, std::string& err) {

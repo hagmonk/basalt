@@ -33,24 +33,64 @@ template <class A>
 void lay_work(Work& w, const Geometry& g, int R, int64_t context, A&& a, bool batch = false) {
     const int64_t E = g.n_embd, P = (int64_t) R * g.n_used;
     auto f = [&](int64_t n) { return (float*) a((size_t) n * 4); };
+    static const bool bf16_streams_sm121 = [] {
+        if (const char* e = std::getenv("MISTRAL5_PROMPT_BF16_STREAMS")) return e[0] != '0';
+        int d = 0, maj = 0, min = 0;
+        return cudaGetDevice(&d) == cudaSuccess &&
+               cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, d) == cudaSuccess &&
+               cudaDeviceGetAttribute(&min, cudaDevAttrComputeCapabilityMinor, d) == cudaSuccess &&
+               maj == 12 && min == 1;
+    }();
+    static const bool compact_sm121 = [] {
+        auto env_on = [](const char* k) {
+            const char* e = std::getenv(k);
+            return !e || e[0] != '0';
+        };
+        if (!env_on("MISTRAL5_PROMPT_BF16_STREAMS") || !env_on("MISTRAL5_PREFILL_BF16_UPD") ||
+            !env_on("MISTRAL5_PREFILL_FUSE") || !env_on("MISTRAL5_SHORTCUT_OVERLAP") ||
+            !env_on("MISTRAL5_ROUTER_BF16_SINGLE") || !env_on("MISTRAL5_PREFILL_LT"))
+            return false;
+        if (const char* e = std::getenv("MISTRAL5_SDSA_MX8_FUSE")) {
+            const int v = std::atoi(e);
+            if (v != 1 && v != 2) return false;
+        }
+        int d = 0, maj = 0, min = 0;
+        return cudaGetDevice(&d) == cudaSuccess &&
+               cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, d) == cudaSuccess &&
+               cudaDeviceGetAttribute(&min, cudaDevAttrComputeCapabilityMinor, d) == cudaSuccess &&
+               maj == 12 && min == 1;
+    }();
+    const bool chunk = R > kRows && !batch;
+    const bool compact = chunk && compact_sm121 && E == 3072;
     w.R = R;
-    w.streams = f((int64_t) R * kStreams * E);
+    w.streams = (chunk && bf16_streams_sm121) ? (float*) a((size_t) R * kStreams * E * 2) : f((int64_t) R * kStreams * E);
     // Reserve R * (E + n_latent) floats for w.upd (and at least R * (E + n_latent) BF16s in w.xa for MISTRAL5_STREAM_K2)
-    // so TP=2 can pack [shared_expert (E) | routed_lat_sum (n_latent)] into one contiguous all-reduce buffer.
+    // so TP=2 can pack [shared_expert (E) | routed_lat_sum (n_latent)] into one contiguous all-reduce buffer while
+    // retaining SM121's compact PromptPath scratch savings on w.xr, w.routed, w.proj, and w.xln.
+    const size_t mtp_fp32 = (size_t) std::min(R, 4096) * E * 4;
+    const size_t row_bf16 = (size_t) R * E * 2;
+    const size_t tp_row_bf16 = (size_t) R * (E + g.n_latent) * 2;
     const int64_t xa_floats = std::max<int64_t>((int64_t) R * E, ((int64_t) R * (E + g.n_latent) + 1) / 2);
-    w.xa = f(xa_floats), w.xr = f(R * E), w.xf = f(R * E), w.upd = f(R * (E + g.n_latent)), w.routed = f(R * E), w.hn = f(R * E);
+    w.xa = compact ? (float*) a(std::max(tp_row_bf16, mtp_fp32)) : f(xa_floats);
+    w.xr = compact ? (float*) a(mtp_fp32) : f(R * E);
+    w.xf = f(R * E);
+    w.upd = f((int64_t) R * (E + g.n_latent));
+    w.routed = compact ? (float*) a(std::max(row_bf16, (size_t) std::min(R, 512) * E * 4)) : f(R * E);
+    w.hn = f(R * E);
     // In a prompt the routed experts finish before the mixer starts, and the shared MLP
     // follows it on the same stream. A decode window can run the two streams concurrently.
-    const bool chunk = R > kRows && !batch;
     const size_t proj = (size_t) R * proj_width(g) * sizeof(float);
-    w.proj = (float*) a(chunk ? std::max(proj, ExpertBufs::hidden_bytes(g, R)) : proj);
+    // PromptPath allocates eb_.xq_h separately and uses it for dense MLP h_bf16, so w.proj needs only proj_width(g).
+    w.proj = (float*) a(proj);
     // A block uses either DeltaProduct or sparse attention.
     const int64_t att = (int64_t) R * g.n_head * g.head_dim, idx = (int64_t) R * g.idx_heads * g.idx_dim;
     w.conv = f(std::max((int64_t) R * g.gdp.conv_cols(), chunk ? att : 0));
     w.ab = f((int64_t) R * g.gdp.heads * (1 + g.gdp.n + g.gdp.rec_n()));   // a prompt slice's rows also hold their inner products
     const int64_t out = std::max((int64_t) R * g.gdp.out_cols(), chunk ? idx : 0);
     w.go = f(out), w.gn = f(out);
-    w.xln = f(R * E), w.iq = chunk ? w.go : f(idx), w.kw = f((int64_t) R * 16 * ((g.idx_dim + g.idx_heads + 15) / 16));
+    const size_t xln_mx8 = (size_t) R * E + 16 + (size_t) R * (E >> 5) + 128 * (size_t) (E >> 5);
+    w.xln = compact ? (float*) a(std::max(xln_mx8, (size_t) std::min(R, 512) * E * 4)) : f(R * E);
+    w.iq = chunk ? w.go : f(idx), w.kw = f((int64_t) R * 16 * ((g.idx_dim + g.idx_heads + 15) / 16));
     w.qf = chunk ? w.gn : f(idx), w.qw = f((int64_t) R * kIdxMaxHeads);
     w.att = chunk ? w.conv : f(att);
     const int64_t wide = std::max<int64_t>({g.n_ff, g.n_ff_exp, (int64_t) g.n_head * g.head_dim, 2 * E});
@@ -60,13 +100,14 @@ void lay_work(Work& w, const Geometry& g, int R, int64_t context, A&& a, bool ba
     w.lat_xq = a(q8_bytes(RW, E));
     w.rlog = f((int64_t) R * g.n_expert), w.rw = f(P), w.lat = f((int64_t) R * g.n_latent), w.latn = f((int64_t) R * g.n_latent);
     w.ids = (int32_t*) a((size_t) P * 4);
-    w.exq = a(q8_bytes(R, g.n_latent));
-    w.ex_ptr = (unsigned long long*) a((size_t) P * 8);
-    w.ex_wt_ptr = (unsigned long long*) a((size_t) P * 8);
-    w.ex_start = (int32_t*) a((size_t) (P + 2) * 4);
+    const int64_t PE = chunk ? (int64_t) RW * g.n_used : P;   // PromptPath uses eb_* and xq_lat_, not decode w.ex_*
+    w.exq = a(q8_bytes(chunk ? RW : R, g.n_latent));
+    w.ex_ptr = (unsigned long long*) a((size_t) PE * 8);
+    w.ex_wt_ptr = (unsigned long long*) a((size_t) PE * 8);
+    w.ex_start = (int32_t*) a((size_t) (PE + 2) * 4);
     w.ex_ng = (int32_t*) a(4);
-    w.ex_dst = (int32_t*) a((size_t) P * 4);
-    w.ex_tok = (int32_t*) a((size_t) P * 4);
+    w.ex_dst = (int32_t*) a((size_t) PE * 4);
+    w.ex_tok = (int32_t*) a((size_t) PE * 4);
     const int64_t zs_cap = std::min<int64_t>(RW * g.n_used, g.n_expert);
     w.ex_act_ids = (uint16_t*) a((size_t) zs_cap * (size_t) g.n_ff_exp * sizeof(uint16_t));
     w.ex_act_cnt = (int32_t*) a((size_t) zs_cap * sizeof(int32_t));
@@ -75,7 +116,19 @@ void lay_work(Work& w, const Geometry& g, int R, int64_t context, A&& a, bool ba
         bk::native_expert_gateless(L, g.clamp);
         w.ex_scr = a(bk::native_expert_scratch_bytes(L, RW * g.n_used));   // a window's
     }
-    w.ex_rows = f(P * g.n_latent);
+    static const bool ex_rows_bf16 = [] {
+        if (const char* e = std::getenv("MISTRAL5_EX_ROWS_BF16")) return e[0] != '0';
+        int d = 0, maj = 0, min = 0;
+        return cudaGetDevice(&d) == cudaSuccess &&
+               cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, d) == cudaSuccess &&
+               cudaDeviceGetAttribute(&min, cudaDevAttrComputeCapabilityMinor, d) == cudaSuccess &&
+               maj == 12 && min == 1;
+    }();
+    // On SM121 prompt chunks (>512 rows), experts_bf16 writes BF16 (2 B/elem); retain FP32 room for <=512-row reads.
+    const size_t ex_rows_bytes = (chunk && ex_rows_bf16)
+        ? std::max<size_t>((size_t) P * g.n_latent * 2, (size_t) 512 * g.n_used * g.n_latent * 4)
+        : (size_t) P * g.n_latent * 4;
+    w.ex_rows = (float*) a(ex_rows_bytes);
     // a window's passes are its rows; a prompt slice's as many rows as 64 MiB of scores hold (up to 1,024)
     w.score_cap = std::max<int64_t>((int64_t) std::min(R, kRows) * context, chunk ? (int64_t) 1 << 24 : 0);
     w.pass = batch ? kRows : (int) std::min<int64_t>(R, std::max<int64_t>(kRows, std::min<int64_t>(1024, w.score_cap / g.top_k)));
@@ -396,6 +449,24 @@ int64_t Session::keys_of(int64_t last) const {
     return std::min<int64_t>(k, m_.context());
 }
 
+bool Session::gdp_decode_mega_on() {
+    static const bool on = [] {
+        if (const char* e = std::getenv("MISTRAL5_GDP_DECODE_MEGA")) return e[0] != '0';
+        int d = 0, maj = 0, min = 0;
+        return cudaGetDevice(&d) == cudaSuccess &&
+               cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, d) == cudaSuccess &&
+               cudaDeviceGetAttribute(&min, cudaDevAttrComputeCapabilityMinor, d) == cudaSuccess &&
+               maj == 12 && min == 1;
+    }();
+    return on;
+}
+
+void Session::normalize_gconv() {
+    if (gconv_head_ == 0) return;
+    gdp_conv_rotate(gconv_, g_.gdp_layers(), gconv_head_, g_.gdp, stream_);
+    gconv_head_ = 0;
+}
+
 // The last window's first `kept` rows (its position says how many) into the kept DeltaProduct states, and the MTP
 // block's caches of the positions whose next token is now known.
 bool Session::settle(int64_t pos, std::string& err) {
@@ -409,6 +480,8 @@ bool Session::settle(int64_t pos, std::string& err) {
         }
         win_rows_ = 0;
         mtp_next_ = 0;
+        gconv_head_ = 0;
+        gconv_inplace_ = false;
         cudaMemsetAsync(gs_, 0, gs_floats_ * 4, stream_);
         cudaMemsetAsync(gconv_, 0, (size_t) g_.gdp_layers() * (g_.gdp.conv - 1) * g_.gdp.conv_cols() * 4, stream_);
         return true;
@@ -455,7 +528,14 @@ bool Session::settle(int64_t pos, std::string& err) {
                 gdp_scan(rec_conv_ + (size_t) b.state * kRows * cc, rec_ab_ + (size_t) b.state * kRows * abw, abw,
                          gs_ + (size_t) b.state * sf, gs_ + (size_t) b.state * sf, n, gs, nullptr, stream_);
     }
-    gdp_conv_commit(rec_in_, cc, (int64_t) kRows * cc, gconv_, g_.gdp_layers(), n, gs, stream_);
+    if (gconv_inplace_ && n == 1) {
+        gconv_head_ = (uint8_t) ((gconv_head_ + 1) % 3);
+        gconv_inplace_ = false;
+    } else {
+        gconv_inplace_ = false;
+        normalize_gconv();
+        gdp_conv_commit(rec_in_, cc, (int64_t) kRows * cc, gconv_, g_.gdp_layers(), n, gs, stream_);
+    }
     if (m_.mtp()) {
         // the rows whose next token is known: the row before the window (h_last_) and the kept rows but the last
         const int64_t from = std::max(mtp_next_, win_pos_ - 1), to = win_pos_ + n - 1;   // [from, to)
@@ -465,11 +545,17 @@ bool Session::settle(int64_t pos, std::string& err) {
             const float* h = tap_ + (size_t) (from - win_pos_) * g_.n_embd;
             const bool first = from == win_pos_ - 1;   // the row before the window first: its state is h_last_
             if (!history_queue(from, (int) (to - from), next.data(), first, first ? tap_ : h)) {
-                if (first) {
+                const int cnt = (int) (to - from);
+                if (first && cnt <= w_.R) {
+                    cudaMemcpyAsync(w_.hn, h_last_, (size_t) g_.n_embd * 4, cudaMemcpyDeviceToDevice, stream_);
+                    if (cnt > 1)
+                        cudaMemcpyAsync(w_.hn + g_.n_embd, tap_, (size_t) (cnt - 1) * g_.n_embd * 4, cudaMemcpyDeviceToDevice, stream_);
+                    if (!mtp_history(w_, from, cnt, next.data(), w_.hn, err)) return false;
+                } else if (first) {
                     cudaMemcpyAsync(ds_.w.hn, h_last_, (size_t) g_.n_embd * 4, cudaMemcpyDeviceToDevice, stream_);
                     if (!mtp_history(w_, from, 1, next.data(), ds_.w.hn, err)) return false;
                     if (to - from > 1 && !mtp_history(w_, from + 1, (int) (to - from - 1), next.data() + 1, tap_, err)) return false;
-                } else if (!mtp_history(w_, from, (int) (to - from), next.data(), h, err)) {
+                } else if (!mtp_history(w_, from, cnt, next.data(), h, err)) {
                     return false;
                 }
             }

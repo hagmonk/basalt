@@ -33,6 +33,7 @@ TensorTpConfig TensorTpConfig::from_env() {
     if (const char* r = std::getenv("BASALT_TP_RANK")) c.tp_rank = std::atoi(r);
     if (const char* m = std::getenv("BASALT_TP_MASTER"); m && m[0]) c.master_addr = m;
     if (const char* b = std::getenv("BASALT_TP_BACKEND"); b && b[0]) c.backend = b;
+    if (const char* bf = std::getenv("BASALT_TP_DECODE_BF16"); bf && bf[0]) c.decode_bf16 = bf[0] != '0';
     if (const char* t = std::getenv("BASALT_TP_CONNECT_TIMEOUT_S"); t && t[0]) c.connect_timeout_s = std::max(5, std::atoi(t));
     return c;
 }
@@ -56,7 +57,7 @@ struct NcclUniqueId {
 };
 using ncclComm_t = void*;
 enum ncclResult_t : int { ncclSuccess = 0 };
-enum ncclDataType_t : int { ncclFloat32 = 7, ncclBfloat16 = 9 };
+enum ncclDataType_t : int { ncclInt32 = 2, ncclFloat32 = 7, ncclBfloat16 = 9 };
 enum ncclRedOp_t : int { ncclSum = 0 };
 
 struct NcclApi {
@@ -170,11 +171,14 @@ struct TensorComm::Impl {
     int cuda_device = 0;
     int sock_fd = -1;
     bool graph_enabled = true;
+    bool decode_bf16_enabled = true;
     std::mutex io_mu;
 
 #if !defined(_WIN32)
     NcclApi nccl;
     ncclComm_t comm = nullptr;
+    static constexpr size_t kDecodeBf16ScratchElems = 65536;
+    uint16_t* decode_bf16_buf = nullptr;
 #endif
     float* tcp_local_h = nullptr;
     float* tcp_peer_h = nullptr;
@@ -203,6 +207,10 @@ struct TensorComm::Impl {
         if (comm && nccl.comm_destroy) {
             (void) nccl.comm_destroy(comm);
             comm = nullptr;
+        }
+        if (decode_bf16_buf) {
+            cudaFree(decode_bf16_buf);
+            decode_bf16_buf = nullptr;
         }
         if (sock_fd >= 0) {
             ::close(sock_fd);
@@ -255,6 +263,14 @@ bool TensorComm::supports_cuda_graph() const {
     return impl_->backend == Impl::Backend::Nccl && impl_->graph_enabled;
 }
 
+bool TensorComm::decode_bf16() const { return impl_->decode_bf16_enabled; }
+
+const char* TensorComm::backend_name() const {
+    if (impl_->backend == Impl::Backend::Nccl) return "nccl";
+    if (impl_->backend == Impl::Backend::Tcp) return "tcp";
+    return "none";
+}
+
 bool TensorComm::init(const TensorTpConfig& cfg, int cuda_device, std::string& err) {
     close();
     if (!cfg.active()) return true;
@@ -275,6 +291,7 @@ bool TensorComm::init(const TensorTpConfig& cfg, int cuda_device, std::string& e
     impl_->cuda_device = cuda_device;
     const char* ge = std::getenv("MISTRAL5_TP_GRAPH");
     impl_->graph_enabled = !ge || ge[0] != '0';
+    impl_->decode_bf16_enabled = cfg.decode_bf16;
 
     addrinfo hints{};
     hints.ai_family = AF_INET;
@@ -435,6 +452,13 @@ bool TensorComm::init(const TensorTpConfig& cfg, int cuda_device, std::string& e
         return false;
     }
     impl_->backend = Impl::Backend::Nccl;
+    if (impl_->decode_bf16_enabled) {
+        if (cudaMalloc((void**) &impl_->decode_bf16_buf, Impl::kDecodeBf16ScratchElems * sizeof(uint16_t)) != cudaSuccess) {
+            err = "TP decode_bf16 scratch cudaMalloc failed";
+            close();
+            return false;
+        }
+    }
     tp_size_ = cfg.tp_size;
     tp_rank_ = cfg.tp_rank;
 
@@ -466,8 +490,9 @@ bool TensorComm::init(const TensorTpConfig& cfg, int cuda_device, std::string& e
         close();
         return false;
     }
-    basalt::log::info("basalt tp", "initialized TP=%d rank=%d backend=nccl (control=%s, graph=%d)", tp_size_, tp_rank_,
-                      cfg.master_addr.c_str(), (int) impl_->graph_enabled);
+    basalt::log::info("basalt tp", "initialized TP=%d rank=%d backend=nccl (control=%s, graph=%d, decode_bf16=%d)",
+                      tp_size_, tp_rank_, cfg.master_addr.c_str(), (int) impl_->graph_enabled,
+                      (int) impl_->decode_bf16_enabled);
     return true;
 #endif
 }
@@ -541,6 +566,24 @@ void TensorComm::all_reduce_sum(float* buf, size_t count, cudaStream_t stream) {
     throw std::runtime_error("TensorComm::all_reduce_sum called on uninitialized communicator");
 }
 
+void TensorComm::all_reduce_sum_decode(float* buf, size_t count, cudaStream_t stream) {
+    if (tp_size_ <= 1 || count == 0) return;
+#if !defined(_WIN32)
+    if (impl_->backend == Impl::Backend::Nccl && impl_->decode_bf16_enabled && impl_->decode_bf16_buf &&
+        count <= Impl::kDecodeBf16ScratchElems) {
+        detail::tp_cast_f32_to_bf16(buf, impl_->decode_bf16_buf, count, stream);
+        const ncclResult_t r =
+            impl_->nccl.all_reduce(impl_->decode_bf16_buf, impl_->decode_bf16_buf, count, ncclBfloat16, ncclSum, impl_->comm, stream);
+        kernels::pdl_state().plain = 1;
+        if (r != ncclSuccess)
+            throw std::runtime_error(std::string("ncclAllReduce(decode_bf16) failed: ") + impl_->nccl.err_str(r));
+        detail::tp_cast_bf16_to_f32(impl_->decode_bf16_buf, buf, count, stream);
+        return;
+    }
+#endif
+    all_reduce_sum(buf, count, stream);
+}
+
 void TensorComm::all_reduce_sum_bf16(uint16_t* buf, size_t count, cudaStream_t stream) {
     if (tp_size_ <= 1 || count == 0) return;
 #if !defined(_WIN32)
@@ -594,6 +637,46 @@ void TensorComm::all_reduce_sum_bf16(uint16_t* buf, size_t count, cudaStream_t s
     }
 #endif
     throw std::runtime_error("TensorComm::all_reduce_sum_bf16 called on uninitialized communicator");
+}
+
+void TensorComm::all_reduce_sum_i32(int32_t* buf, size_t count, cudaStream_t stream) {
+    if (tp_size_ <= 1 || count == 0) return;
+#if !defined(_WIN32)
+    if (impl_->backend == Impl::Backend::Nccl) {
+        const ncclResult_t r = impl_->nccl.all_reduce(buf, buf, count, ncclInt32, ncclSum, impl_->comm, stream);
+        kernels::pdl_state().plain = 1;
+        if (r != ncclSuccess)
+            throw std::runtime_error(std::string("ncclAllReduce(i32) failed: ") + impl_->nccl.err_str(r));
+        return;
+    }
+    if (impl_->backend == Impl::Backend::Tcp) {
+        std::string err;
+        if (!impl_->ensure_tcp_bounce(count, err)) throw std::runtime_error(err);
+        auto* local_i32 = reinterpret_cast<int32_t*>(impl_->tcp_local_h);
+        auto* peer_i32 = reinterpret_cast<int32_t*>(impl_->tcp_peer_h);
+        const size_t bytes = count * sizeof(int32_t);
+        if (const cudaError_t e1 = cudaMemcpyAsync(local_i32, buf, bytes, cudaMemcpyDeviceToHost, stream); e1 != cudaSuccess)
+            throw std::runtime_error(std::string("TP TCP i32 all-reduce D2H memcpy failed: ") + cudaGetErrorString(e1));
+        if (const cudaError_t e2 = cudaStreamSynchronize(stream); e2 != cudaSuccess)
+            throw std::runtime_error(std::string("TP TCP i32 all-reduce D2H sync failed: ") + cudaGetErrorString(e2));
+        bool io_ok = false;
+        if (tp_rank_ == 0) {
+            io_ok = write_all_fd(impl_->sock_fd, local_i32, bytes, err) &&
+                    read_all_fd(impl_->sock_fd, peer_i32, bytes, err);
+        } else {
+            io_ok = read_all_fd(impl_->sock_fd, peer_i32, bytes, err) &&
+                    write_all_fd(impl_->sock_fd, local_i32, bytes, err);
+        }
+        if (!io_ok) throw std::runtime_error("TP TCP i32 all-reduce socket exchange: " + err);
+        for (size_t i = 0; i < count; ++i) local_i32[i] += peer_i32[i];
+        if (cudaMemcpyAsync(buf, local_i32, bytes, cudaMemcpyHostToDevice, stream) != cudaSuccess ||
+            cudaStreamSynchronize(stream) != cudaSuccess)
+            throw std::runtime_error("TP TCP i32 all-reduce H2D failed");
+        kernels::pdl_state().plain = 1;
+        return;
+    }
+#endif
+    throw std::runtime_error("TensorComm::all_reduce_sum_i32 called on uninitialized communicator");
 }
 
 }  // namespace basalt::core

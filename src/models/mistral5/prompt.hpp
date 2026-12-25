@@ -32,6 +32,7 @@ struct Work;
 /// The device buffers of a run of routed-expert products over up to max_pairs (row, slot) pairs.
 struct ExpertBufs {
     bool neuron_major = false;
+    bool up_neuron_major = false;
     void* sort_scr = nullptr;
     int32_t *bounds = nullptr, *tok = nullptr, *dst = nullptr, *exp = nullptr, *blk = nullptr;   // [n_expert + 1], [max_pairs] x 3, [n_expert + 1]
     void* xq_h = nullptr;   // MXFP8 planes of H [max_pairs][n_ff_exp]
@@ -46,13 +47,14 @@ struct ExpertBufs {
 /// [n_latent]. The buffers hold max_pairs pairs (rows * n_used at least) and size the products' grids.
 void expert_products(const Geometry& g, const ExpertBufs& b, const unsigned long long* up_blobs,
                      const unsigned long long* dn_blobs, const void* xq_lat, int64_t lat_rows, const int32_t* ids, int rows,
-                     int64_t max_pairs, float* out, cudaStream_t st);
+                     int64_t max_pairs, float* out, cudaStream_t st, uint16_t* out_bf16 = nullptr);
 
 class PromptPath {
 public:
-    static constexpr int kMaxChunk = 16384;
+    static constexpr int kMaxChunk = 32768;
     static constexpr int kHomeChunk = 8192;   // the chunk held beside the tier and elastic KV (as DeepSeek/ERNIE hold 8192)
     static constexpr int kMinChunk = 512;
+    static int max_chunk();
 
     explicit PromptPath(Mistral5Model& m);
     ~PromptPath();
@@ -133,6 +135,7 @@ public:
     /// The routed experts of MoE layer `l` on the planes latent() wrote: choices `ids` [rows][k] (expert_products) into
     /// `out` [rows * k][n_latent] (row r * k + slot); then the layer's staging is free for the layer two after it.
     void experts(int l, const int32_t* ids, int rows, float* out, cudaStream_t st);
+    void experts_bf16(int l, const int32_t* ids, int rows, uint16_t* out_bf16, cudaStream_t st);
     /// Shortcut MoE dual-stream prefill overlap: runs route + latent + experts + latent_combine + lat_up on aux_stream()
     /// concurrently with GDP/SDSA mixer + shared_expert on the main stream (requires disjoint eb_.xq_h / sh_xq_h_).
     cudaStream_t aux_stream() const { return aux_; }
@@ -169,8 +172,10 @@ private:
     std::unique_ptr<Work> w_;
     cudaStream_t copy_ = nullptr;
     cudaStream_t aux_ = nullptr;
-    cudaEvent_t copied_[2] = {}, done_[2] = {}, staged_ = nullptr, fork_ev_ = nullptr, join_ev_ = nullptr;
-    int32_t* io_h_ = nullptr;           // pinned [2][kMaxChunk]
+    static constexpr int kStageRing = 4;
+    cudaEvent_t copied_[2] = {}, done_[2] = {}, staged_[kStageRing] = {}, fork_ev_ = nullptr, join_ev_ = nullptr;
+    int stage_i_ = 0;
+    int32_t* io_h_ = nullptr;           // pinned [kStageRing][2][kMaxChunk]
     std::vector<void*> bufs_;
     bool began_ = false;
     bool cached_small_ = false;         // keeps kMinChunk buffers resident across short prompts when all experts fit on card

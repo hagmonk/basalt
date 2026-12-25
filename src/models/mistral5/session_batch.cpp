@@ -19,6 +19,57 @@ namespace basalt::models::mistral5 {
 
 model::BatchShared& Session::batch_shared() { return m_.batch().shared; }
 
+bool Session::batch_captured() const {
+    static const bool on = [] {
+        if (const char* e = std::getenv("MISTRAL5_BATCH_GRAPH")) return e[0] != '0';
+        int d = 0, maj = 0, min = 0;
+        return cudaGetDevice(&d) == cudaSuccess &&
+               cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, d) == cudaSuccess &&
+               cudaDeviceGetAttribute(&min, cudaDevAttrComputeCapabilityMinor, d) == cudaSuccess &&
+               maj == 12 && min == 1;
+    }();
+    // On TP=2, lockstep graph capture/replay is coordinated inside batch_forward()/tp_batch_decode().
+    return on && !m_.tp_active() && batch_capture_ok_ && m_.experts()->all_on_card();
+}
+
+void Session::batch_reserve_begin() {
+    if (!m_.mtp()) return;
+    BatchScratch& b = m_.batch();
+    b.hist.on = true;
+    b.hist.cap = std::min(kHistoryRows, b.w.R);
+    b.hist.items.clear(), b.hist.tok.clear(), b.hist.pos.clear();
+    b.hist.rows = 0;
+    if (m_.tp_leader()) {
+        TpHeader hh{};
+        hh.op = (uint8_t) TpOp::HistoryBegin;
+        hh.aux = (uint32_t) b.hist.cap;
+        std::string herr;
+        (void) m_.tp_send(hh, nullptr, 0, false, &herr);
+    }
+}
+
+bool Session::batch_reserve_end(bool ok, std::string& err) {
+    if (!m_.mtp()) return ok;
+    BatchScratch& b = m_.batch();
+    b.hist.on = false;
+    if (m_.tp_leader()) {
+        TpHeader hf{};
+        hf.op = (uint8_t) TpOp::HistoryFlush;
+        hf.flags = ok ? 0u : 1u;
+        std::string herr;
+        if (!m_.tp_send(hf, nullptr, 0, false, &herr)) {
+            if (err.empty()) err = "mistral5 tp history_flush: " + herr;
+            ok = false;
+        }
+    }
+    if (!ok) {
+        b.hist.items.clear(), b.hist.tok.clear(), b.hist.pos.clear();
+        b.hist.rows = 0;
+        return false;
+    }
+    return history_flush(err);
+}
+
 // The session's last window settled and its prompt's room back, as a window of its own starts.
 bool Session::batch_reserve(const model::DecodeRequest& r, std::string& err) {
     if (stale_ && r.pos > 0) {
@@ -61,6 +112,7 @@ bool Session::batch_stage(const model::BatchView& v, model::GraphLru<core::Captu
         }
     BatchScratch& b = m_.batch();
     batch_prompt_ = v.w.rows > b.w.R;
+    batch_capture_ok_ = false;
     if (batch_prompt_) {
         if (!prompt_) {
             err = "batched prompt requires PromptPath";
@@ -92,6 +144,8 @@ bool Session::batch_stage(const model::BatchView& v, model::GraphLru<core::Captu
     if (!m_.experts()->begin_window(stream_, err) || !m_.experts()->launch_peers(v.w.rows, err)) return false;
     segs_.clear();
     any_head_ = false;
+    bool all_uniform = true;
+    const int rows0 = v.n > 0 ? v.w.segs[0].rows : 0;
     VheadBatchSlot bslots[kBatchCap];
     for (int i = 0; i < v.n; ++i) {
         Session* s = static_cast<Session*>(v.ss[i]);
@@ -100,11 +154,14 @@ bool Session::batch_stage(const model::BatchView& v, model::GraphLru<core::Captu
         segs_.push_back({s, sg.row0, sg.rows, sg.pos0, keys});
         key.push_back((uint64_t) keys);
         any_head_ = any_head_ || v.head[i] > 0;
+        all_uniform = all_uniform && sg.rows == rows0;
         bslots[i] = {v.head[i], v.head[i] > 0 && s->can_use_vhead(v.reqs[i], v.w.rows, v.reqs[i].logits != nullptr)};
     }
+    // Capture uniform rows==1 (c>=5 / spec=0) and uniform rows==2 (c=4 steady-state spec=2 / C4); avoid churn on mixed lengths.
+    batch_capture_ok_ = all_uniform && (rows0 == 1 || rows0 == 2);
     b.vhead = any_head_ &&
               vhead_batch_eligible(m_.head_vproxy() != nullptr, m_.vhead_ws() != nullptr,
-                                   bk::mx_vhead_supported((int) g_.n_embd, (int) g_.n_vocab, v.w.rows), bslots, v.n);
+                                   bk::mx_vhead_supported((int) g_.n_embd, (int) m_.head().rows, v.w.rows), bslots, v.n);
     key.push_back(any_head_ ? (b.vhead ? 2u : 1u) : 0u);
     key.push_back(m_.experts()->all_on_card() ? 1u : 0u);
     const int slot = (int) (b.stage_n++ % kStage);
@@ -135,16 +192,29 @@ void Session::stage_row_kv(int slot, bool mtp) {
     cudaMemcpyAsync(b.row_kv + first, h + first, n * sizeof(void*), cudaMemcpyHostToDevice, stream_);
     if (mtp) return;
     GdpSeg* gs = b.gseg_h + (size_t) slot * basalt::kernels::kWindowSegsMax;
+    int total_rows = 0;
+    for (const Seg& sg : segs_) total_rows += sg.rows;
+    const bool mega_inplace = gdp_decode_mega_on() && g_.gdp.n == 3 && g_.gdp.conv == 4 && !prompt_rows(total_rows);
     for (size_t i = 0; i < segs_.size(); ++i) {
-        const Session& t = *segs_[i].s;
-        gs[i] = GdpSeg{t.gconv_, t.rec_in_, t.rec_conv_, t.rec_ab_, t.gs_, t.gs_win_, segs_[i].row0, segs_[i].rows};
+        Session& t = *segs_[i].s;
+        if (segs_[i].rows == 1 && mega_inplace) {
+            // Update gconv_ circular ring in-place inside gdp_decode_mega_segs; settle() advances gconv_head_ with 0 launches.
+            t.gconv_inplace_ = true;
+            gs[i] = GdpSeg{t.gconv_, nullptr, nullptr, nullptr, t.gs_, t.gs_win_, segs_[i].row0, 1, t.gconv_head_};
+        } else {
+            t.normalize_gconv();
+            t.gconv_inplace_ = false;
+            const bool need_rec = segs_[i].rows > 1 || !mega_inplace;
+            gs[i] = GdpSeg{t.gconv_, t.rec_in_, need_rec ? t.rec_conv_ : nullptr, need_rec ? t.rec_ab_ : nullptr,
+                           t.gs_, t.gs_win_, segs_[i].row0, segs_[i].rows, 0};
+        }
     }
     cudaMemcpyAsync(b.gseg, gs, segs_.size() * sizeof(GdpSeg), cudaMemcpyHostToDevice, stream_);
 }
 
 // On the leader: every row through the blocks (launches only), each segment's state its own session's.
 bool Session::batch_forward(const model::BatchView& v, std::string& err) {
-    const auto send_tp_batch = [&](TpOp op, int64_t pos_meta) -> bool {
+    const auto send_tp_batch = [&](TpOp op, int64_t pos_meta, uint8_t flags = 0) -> bool {
         if (!m_.tp_leader()) return true;
         const size_t nseg = segs_.size();
         const size_t seg_b = nseg * sizeof(TpBatchSeg);
@@ -152,11 +222,13 @@ bool Session::batch_forward(const model::BatchView& v, std::string& err) {
         std::vector<uint8_t> payload(seg_b + 2 * tok_b);
         auto* ps = reinterpret_cast<TpBatchSeg*>(payload.data());
         for (size_t i = 0; i < nseg; ++i)
-            ps[i] = TpBatchSeg{segs_[i].s->slot_id(), segs_[i].row0, segs_[i].rows, 0, segs_[i].pos, segs_[i].keys};
+            ps[i] = TpBatchSeg{segs_[i].s->slot_id(), segs_[i].row0, segs_[i].rows,
+                               i < (size_t) v.n ? v.head[i] : 0, segs_[i].pos, segs_[i].keys};
         std::memcpy(payload.data() + seg_b, v.w.tokens.data(), tok_b);
         std::memcpy(payload.data() + seg_b + tok_b, v.w.positions.data(), tok_b);
         TpHeader h{};
         h.op = (uint8_t) op;
+        h.flags = flags;
         h.slot = (uint16_t) slot_id_;
         h.aux = (uint32_t) v.w.rows;
         h.pos = pos_meta;
@@ -180,7 +252,7 @@ bool Session::batch_forward(const model::BatchView& v, std::string& err) {
                 Session* s = static_cast<Session*>(v.ss[i]);
                 const Seg& sg = segs_[(size_t) i];
                 const float* hx = w.hn + (size_t) (sg.row0 + sg.rows - h) * E;
-                mx8(m_.batch().w, m_.head(), hx, h, s->logits_, true);
+                run_head(m_.batch().w, hx, h, s->logits_, false);
             }
         } catch (const std::exception& e) {
             err = e.what();
@@ -188,12 +260,58 @@ bool Session::batch_forward(const model::BatchView& v, std::string& err) {
         }
         return check(err);
     }
-    if (!send_tp_batch(TpOp::BatchDecode, 0)) return false;
-    Work& w = m_.batch().w;
+    BatchScratch& b = m_.batch();
+    TpGraphMode gmode = TpGraphMode::Direct;
+    uint64_t gid = 0;
+    static const bool tp_batch_graph_on = [] {
+        if (const char* e = std::getenv("MISTRAL5_BATCH_GRAPH")) return e[0] != '0';
+        int d = 0, maj = 0, min = 0;
+        return cudaGetDevice(&d) == cudaSuccess &&
+               cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, d) == cudaSuccess &&
+               cudaDeviceGetAttribute(&min, cudaDevAttrComputeCapabilityMinor, d) == cudaSuccess &&
+               maj == 12 && min == 1;
+    }();
+    if (m_.tp_active() && tp_batch_graph_on && m_.tp_graph_ok() && batch_capture_ok_ && m_.experts()->all_on_card()) {
+        constexpr size_t kMaxTpBatchGraphs = 32;
+        std::vector<uint64_t> gkey;
+        gkey.reserve(2 + segs_.size() * 4);
+        gkey.push_back((uint64_t) v.w.rows);
+        gkey.push_back(any_head_ ? (b.vhead ? 2u : 1u) : 0u);
+        for (const Seg& sg : segs_) {
+            gkey.push_back((uint64_t) sg.s->slot_id());
+            gkey.push_back((uint64_t) sg.row0);
+            gkey.push_back((uint64_t) sg.rows);
+            gkey.push_back((uint64_t) sg.keys);
+        }
+        if (const auto it = b.tp_graph_ids.find(gkey); it != b.tp_graph_ids.end()) {
+            gmode = TpGraphMode::Replay;
+            gid = it->second;
+        } else if (b.tp_direct.insert(gkey).second || b.tp_graphs.size() >= kMaxTpBatchGraphs) {
+            gmode = TpGraphMode::Direct;
+        } else {
+            gmode = TpGraphMode::CaptureAndLaunch;
+            gid = b.next_tp_graph_id++;
+            b.tp_graph_ids.emplace(std::move(gkey), gid);
+        }
+    }
+    const uint8_t bflags = (uint8_t) (((uint8_t) gmode & 0x03u) | (any_head_ ? 0x04u : 0u) | (b.vhead ? 0x08u : 0u));
+    if (!send_tp_batch(TpOp::BatchDecode, (int64_t) gid, bflags)) return false;
+    Work& w = b.w;
     try {
         const bk::PdlScope pdl(true, true);   // the window's kernels launch in the shadow of the ones before them
-        embed_streams(m_.embedding(), w.io, v.w.rows, g_.n_embd, w.streams, stream_);
-        body(w, v.w.rows, any_head_ ? v.w.rows : 0, 0, true, -1, m_.batch().vhead);
+        if (gmode == TpGraphMode::Replay) {
+            if (!b.tp_graphs.at(gid).launch(stream_, err)) return false;
+        } else if (gmode == TpGraphMode::Direct) {
+            embed_streams(m_.embedding(), w.io, v.w.rows, g_.n_embd, w.streams, stream_);
+            body(w, v.w.rows, any_head_ ? v.w.rows : 0, 0, true, -1, b.vhead);
+        } else {
+            core::CapturedGraph gr;
+            if (!gr.begin(stream_, err)) return false;
+            embed_streams(m_.embedding(), w.io, v.w.rows, g_.n_embd, w.streams, stream_);
+            body(w, v.w.rows, any_head_ ? v.w.rows : 0, 0, true, -1, b.vhead);
+            if (!gr.end(stream_, err) || !gr.launch(stream_, err)) return false;
+            b.tp_graphs.emplace(gid, std::move(gr));
+        }
     } catch (const std::exception& e) {
         err = e.what();
         return false;
@@ -238,8 +356,12 @@ void Session::batch_take(const model::BatchView& v, int i) {
     vhead_.record(m_.batch().vhead && h > 0, h);
     if (h == 0) return;
     const size_t V = (size_t) g_.n_vocab;
-    cudaMemcpyAsync(logits_, m_.batch().logits + (size_t) (sg.row0 + sg.rows - h) * V, (size_t) h * V * 4,
-                    cudaMemcpyDeviceToDevice, v.stream);
+    // When batch_draw_all samples directly from m_.batch().logits under mx_vhead (and caller didn't request
+    // logits), copying approximate logits into per-slot logits_ is dead work: ensure_exact_head() recomputes from tap_.
+    const bool skip_copy = m_.batch().vhead && !r.logits && static_cast<Session*>(v.ss[0])->batch_draw_mode_ != 0;
+    if (!skip_copy)
+        cudaMemcpyAsync(logits_, m_.batch().logits + (size_t) (sg.row0 + sg.rows - h) * V, (size_t) h * V * 4,
+                        cudaMemcpyDeviceToDevice, v.stream);
     if (r.logits) cudaMemcpyAsync(r.logits, logits_ + (size_t) (h - 1) * V, V * 4, cudaMemcpyDeviceToHost, v.stream);
 }
 
@@ -247,54 +369,107 @@ const int32_t* Session::batch_draw(const model::BatchView& v, int i, std::string
     return draw(v.reqs[i], 0, v.head[i], v.stream, err);
 }
 
-// Slot i's sampler settings, for every slot of the window, when all of them can draw in one call: each has one row and one
-// head row, a request that samples (no history, no bias or mask of its own, nothing drawn, no xtc), a list past the narrow path,
-// and the same settings as slot 0 but for its seed and draw index. Each slot's pick is then the one its own call makes.
+// Determine whether all v.n slots (possibly multi-row speculative segments) can be sampled in one kernel launch
+// directly from m_.batch().logits: mode 2 = all-greedy, mode 1 = shared wide sampled, mode 3 = narrow sorted.
 bool Session::batch_draw_rows(const model::BatchView& v) {
+    batch_draw_mode_ = 0;
     bk::SamplerParams* own = m_.batch().rows_p;
     const model::BatchWindow::Seg& s0 = v.w.segs[0];
+    bool all_greedy = true;
+    bool all_wide = true;
+    bool all_narrow = true;
+    int total_rows = 0;
     for (int i = 0; i < v.n; ++i) {
         const model::DecodeRequest& r = v.reqs[i];
         const model::BatchWindow::Seg& sg = v.w.segs[(size_t) i];
-        if (v.head[i] != 1 || sg.rows != 1 || sg.row0 != s0.row0 + i || r.sampling == nullptr ||
-            (r.history != nullptr && r.history_len > 0))
+        if (sg.rows < 1 || v.head[i] != sg.rows || sg.row0 != s0.row0 + total_rows ||
+            total_rows + sg.rows > kBatchCap || (r.history != nullptr && r.history_len > 0))
             return false;
-        own[i] = *r.sampling;
-        own[i].logit_bias = static_cast<Session*>(v.ss[i])->draws_.bias();
-        if (!bk::sampler_rows_batchable(own[i]) || bk::sampler_list_len(own[i].top_k, g_.n_vocab) <= bk::kSamplerNarrowMax ||
-            (i > 0 && !bk::sampler_rows_share(own[0], own[i])))
-            return false;
+        bk::SamplerParams sp{};
+        if (r.sampling) sp = *r.sampling;
+        else {
+            sp.greedy = true;
+            sp.temperature = 0.0f;
+        }
+        sp.logit_bias = static_cast<Session*>(v.ss[i])->draws_.bias();
+        const bool is_greedy = sp.greedy || sp.temperature <= 0.0f;
+        const bool plain = sp.logit_bias == nullptr && sp.allow_mask == nullptr &&
+                           sp.penalty_last_n <= 0 && sp.top_ids == nullptr && sp.n_top == 0 &&
+                           sp.n_drawn == 0 && !sp.draw_drafts && sp.row_offsets == nullptr;
+        all_greedy = all_greedy && is_greedy && plain;
+        all_wide = all_wide && bk::sampler_rows_batchable(sp) &&
+                   bk::sampler_list_len(sp.top_k, g_.n_vocab) > bk::kSamplerNarrowMax &&
+                   (i == 0 || bk::sampler_rows_share(own[0], sp));
+        all_narrow = all_narrow && !is_greedy && plain && sp.think_temperature < 0.0f &&
+                     sp.xtc_prob <= 0.0f && bk::sampler_list_len(sp.top_k, g_.n_vocab) <= 32;
+        for (int j = 0; j < sg.rows; ++j) {
+            own[total_rows + j] = sp;
+            own[total_rows + j].counter = sp.counter + (uint64_t) j;
+        }
+        total_rows += sg.rows;
     }
-    return true;
+    if (total_rows < 2) return false;
+    if (all_greedy) {
+        batch_draw_mode_ = 2;
+        return true;
+    }
+    if (all_wide) {
+        batch_draw_mode_ = 1;
+        return true;
+    }
+    if (all_narrow && bk::sample_rows_supported(own, total_rows, g_.n_vocab, v.stream)) {
+        batch_draw_mode_ = 3;
+        return true;
+    }
+    return false;
 }
 
-bool Session::batch_draw_together(const model::BatchView& v) { return !batch_prompt_ && v.n >= 2 && batch_draw_rows(v); }
+bool Session::batch_draw_together(const model::BatchView& v) {
+    batch_draw_mode_ = 0;
+    return !batch_prompt_ && v.n >= 2 && batch_draw_rows(v);
+}
 
-// Every slot's pick in one wide sampler call over the window's rows (each slot's logits are still copied to its own too).
+// Every slot's picks (1 or more rows per slot) in one batched sampler call over the window's rows.
 bool Session::batch_draw_all(const model::BatchView& v, const int32_t** picks, std::string& err) {
     BatchScratch& bs = m_.batch();
-    const bk::SamplerParams* own = bs.rows_p;   // as batch_draw_together left them
-    uint64_t ids[2 * kBatchCap] = {};
+    const bk::SamplerParams* own = bs.rows_p;   // as batch_draw_together left them (1 entry per row)
+    const int row0 = v.w.segs[0].row0;
+    const float* logits = bs.logits + (size_t) row0 * g_.n_vocab;
+    int total_rows = 0;
     for (int i = 0; i < v.n; ++i) {
+        const model::BatchWindow::Seg& sg = v.w.segs[(size_t) i];
         Session& s = *static_cast<Session*>(v.ss[i]);
-        ids[i] = own[i].seed;
-        ids[kBatchCap + i] = own[i].counter;
-        s.history_len_ = 0;   // as draw() leaves them
-        s.sampling_ = own[i];
+        s.history_len_ = 0;
+        s.sampling_ = own[total_rows];
+        picks[i] = bs.picks_h + total_rows;
+        total_rows += sg.rows;
     }
-    bk::SamplerParams shared = own[0];
-    shared.row_seeds = bs.draw_ids;
-    shared.row_counters = bs.draw_ids + kBatchCap;
-    if (cudaMemcpyAsync(bs.draw_ids, ids, sizeof(ids), cudaMemcpyHostToDevice, v.stream) != cudaSuccess) {
+    if (batch_draw_mode_ == 2) {
+        bk::SamplerParams greedy;
+        greedy.greedy = true;
+        greedy.temperature = 0.0f;
+        bk::sample_tokens(logits, total_rows, g_.n_vocab, nullptr, 0, greedy, bs.picks, v.stream);
+    } else if (batch_draw_mode_ == 3) {
+        bk::sample_rows_sorted(logits, total_rows, g_.n_vocab, nullptr, 0, own, bs.picks, v.stream);
+    } else {
+        uint64_t ids[2 * kBatchCap] = {};
+        for (int r = 0; r < total_rows; ++r) {
+            ids[r] = own[r].seed;
+            ids[kBatchCap + r] = own[r].counter;
+        }
+        bk::SamplerParams shared = own[0];
+        shared.row_seeds = bs.draw_ids;
+        shared.row_counters = bs.draw_ids + kBatchCap;
+        if (cudaMemcpyAsync(bs.draw_ids, ids, sizeof(ids), cudaMemcpyHostToDevice, v.stream) != cudaSuccess) {
+            err = "the pick failed";
+            return false;
+        }
+        bk::sample_tokens(logits, total_rows, g_.n_vocab, nullptr, 0, shared, bs.picks, v.stream);
+    }
+    if (cudaMemcpyAsync(bs.picks_h, bs.picks, (size_t) total_rows * 4, cudaMemcpyDeviceToHost, v.stream) != cudaSuccess) {
         err = "the pick failed";
         return false;
     }
-    bk::sample_tokens(bs.logits + (size_t) v.w.segs[0].row0 * g_.n_vocab, v.n, g_.n_vocab, nullptr, 0, shared, bs.picks, v.stream);
-    if (cudaMemcpyAsync(bs.picks_h, bs.picks, (size_t) v.n * 4, cudaMemcpyDeviceToHost, v.stream) != cudaSuccess) {
-        err = "the pick failed";
-        return false;
-    }
-    for (int i = 0; i < v.n; ++i) picks[i] = bs.picks_h + i;
     return true;
 }
 

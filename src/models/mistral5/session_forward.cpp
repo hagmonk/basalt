@@ -138,24 +138,28 @@ bool Session::forward(const int32_t* tokens, int rows, int64_t pos0, int head, c
     return ok && check(err) && !ex->failed(err);
 }
 
-void Session::mx8(Work& w, const Mx8& m, const float* x, int rows, float* y, bool quantize) {
-    if (prompt_rows(rows)) {   // a prompt chunk: the tensor cores
-        prompt_->mx8(m, x, rows, y, stream_);
-        return;
-    }
-    if (quantize) bk::native_quantize_q8_1(x, w.xq, (int) m.K, rows, stream_);
+void Session::mx8_xq(const Mx8& m, const void* xq_in, int rows, float* y) {
     if (m.q4 || m.q4k) {
         const size_t xq_row_b = (size_t) (m.K / 32) * 36;
         for (int r0 = 0; r0 < rows; r0 += 8) {
             const int n = std::min(8, rows - r0);
-            const void* xq = static_cast<const uint8_t*>(w.xq) + (size_t) r0 * xq_row_b;
+            const void* xq = static_cast<const uint8_t*>(xq_in) + (size_t) r0 * xq_row_b;
             float* yr = y + (size_t) r0 * m.rows;
             if (m.q4) bk::native_q4_0_mmvq(m.q4, xq, yr, (int) m.K, (int) m.rows, n, stream_);
             else bk::native_q4_k_mmvq(m.q4k, xq, yr, (int) m.K, (int) m.rows, n, stream_);
         }
         return;
     }
-    bk::native_mxfp8_mmvq(m.w, w.xq, y, (int) m.K, (int) m.rows, rows, stream_);
+    bk::native_mxfp8_mmvq(m.w, xq_in, y, (int) m.K, (int) m.rows, rows, stream_);
+}
+
+void Session::mx8(Work& w, const Mx8& m, const float* x, int rows, float* y, bool quantize) {
+    if (prompt_rows(rows)) {   // a prompt chunk: the tensor cores
+        prompt_->mx8(m, x, rows, y, stream_);
+        return;
+    }
+    if (quantize) bk::native_quantize_q8_1(x, w.xq, (int) m.K, rows, stream_);
+    mx8_xq(m, w.xq, rows, y);
 }
 
 void Session::bf16(const uint16_t* w, int64_t n_out, int64_t K, const float* x, int rows, float* y, int64_t ld_y) {
@@ -229,29 +233,28 @@ void Session::gdp(Work& w, const BlockWeights& b, int rows, bool window, bool xq
     float* st = gs_ + (size_t) b.state * sf;
     float* cst = gconv_ + (size_t) b.state * (s.conv - 1) * cc;
     if (window) {
-        static const bool use_mega = [] {
-            if (const char* e = std::getenv("MISTRAL5_GDP_DECODE_MEGA")) return e[0] != '0';
-            int d = 0, maj = 0, min = 0;
-            return cudaGetDevice(&d) == cudaSuccess &&
-                   cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, d) == cudaSuccess &&
-                   cudaDeviceGetAttribute(&min, cudaDevAttrComputeCapabilityMinor, d) == cudaSuccess &&
-                   maj == 12 && min == 1;
-        }();
-        if (use_mega && s.n == 3 && s.conv == 4 && !prompt_rows(rows)) {
+        if (gdp_decode_mega_on() && s.n == 3 && s.conv == 4 && !prompt_rows(rows)) {
             if (batch) {
                 const GdpOff off{(int64_t) b.state * (s.conv - 1) * cc, (int64_t) b.state * kRows * cc,
                                  (int64_t) b.state * kRows * abw, (int64_t) b.state * (int64_t) sf};
                 gdp_decode_mega_segs(w.proj, P, b.gdp.conv, w.ab, abw, b.gdp.a_log, b.gdp.dt_bias, b.gdp.norm,
                                      g_.rms_eps, s, nullptr, w.xq, m_.batch().gseg, (int) segs_.size(), off, stream_);
             } else {
+                normalize_gconv();
+                gconv_inplace_ = false;
                 float* in = rec_in_ + (size_t) b.state * kRows * cc;
-                float* conv = rec_conv_ + (size_t) b.state * kRows * cc;
-                gdp_decode_mega(w.proj, P, b.gdp.conv, cst, ab, ab, abw, b.gdp.a_log, b.gdp.dt_bias, st,
+                float* conv = rows > 1 ? (rec_conv_ + (size_t) b.state * kRows * cc) : nullptr;
+                float* rab = rows > 1 ? ab : nullptr;
+                gdp_decode_mega(w.proj, P, b.gdp.conv, cst, ab, rab, abw, b.gdp.a_log, b.gdp.dt_bias, st,
                                 gs_win_ + (size_t) b.state * sf, conv, in, b.gdp.norm, g_.rms_eps, rows, s, nullptr,
                                 w.xq, stream_);
             }
             mx8(w, b.gdp.out, w.gn, rows, w.upd, false);
             return;
+        }
+        if (!batch) {
+            normalize_gconv();
+            gconv_inplace_ = false;
         }
         if (batch) {   // every segment in one launch each, on its own session's history, records and states
             const GdpOff off{(int64_t) b.state * (s.conv - 1) * cc, (int64_t) b.state * kRows * cc, (int64_t) b.state * kRows * abw,
@@ -268,6 +271,15 @@ void Session::gdp(Work& w, const BlockWeights& b, int rows, bool window, bool xq
             gdp_scan(conv, ab, abw, st, gs_win_ + (size_t) b.state * sf, rows, s, w.go, stream_);
         }
     } else {
+        if (batch) {
+            for (const Seg& sg : segs_) {
+                sg.s->normalize_gconv();
+                sg.s->gconv_inplace_ = false;
+            }
+        } else {
+            normalize_gconv();
+            gconv_inplace_ = false;
+        }
         const int gdp_slice_rows = gdp_slice_rows_cfg;
         if (gdp_slice_rows > 0 && rows > gdp_slice_rows && prompt_rows(rows)) {
             if (prefill_fuse_enabled() && prompt_ != nullptr) {
@@ -388,7 +400,7 @@ void Session::sdsa_keys(Work& w, const SdsaWeights& s, const SdsaCache& c, const
                         bool keys_only, bool xq, int state, bool idx_q_preq) {
     const int E = g_.n_embd;
     const int64_t qd = (int64_t) g_.n_head * g_.head_dim, kwr = s.idx_kw.rows;
-    const bool kv_only = keys_only && prompt_rows(rows) && s.qkv_kv.mx8_lt != nullptr;
+    const bool kv_only = keys_only && s.qkv_kv.w != nullptr && (!prompt_rows(rows) || s.qkv_kv.mx8_lt != nullptr);
     const int64_t ld = kv_only ? s.qkv_kv.rows : s.qkv.rows;
     const int64_t kv_off = kv_only ? 0 : qd;
     const int H = keys_only ? 0 : g_.idx_heads;
@@ -454,11 +466,29 @@ void Session::sdsa(Work& w, const SdsaWeights& s, const SdsaCache& c, const floa
                    cudaDeviceGetAttribute(&min, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess &&
                    maj == 12 && min == 1;
         }();
-        const bool use_f16 = scores_f16 && !use_q8 && g_.top_k == 2048 && kb > 8192 && (idx_stride(sc) & 3) == 0;
-        const int64_t cap = use_f16 ? w.score_cap * 2 : w.score_cap;
+        static const bool scores_u8 = [] {
+            if (const char* e = std::getenv("MISTRAL5_SDSA_SCORES_U8")) return e[0] != '0';
+            int dev = 0, maj = 0, min = 0;
+            return cudaGetDevice(&dev) == cudaSuccess &&
+                   cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
+                   cudaDeviceGetAttribute(&min, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess &&
+                   maj == 12 && min == 1;
+        }();
+        const bool use_u8 = scores_u8 && !use_q8 && g_.top_k == 2048 && kb > 32768 && (idx_stride(sc) & 3) == 0;
+        const bool use_f16 = !use_u8 && scores_f16 && !use_q8 && g_.top_k == 2048 && kb > 8192 && (idx_stride(sc) & 3) == 0;
+        const int64_t cap = use_u8 ? w.score_cap * 4 : (use_f16 ? w.score_cap * 2 : w.score_cap);
         const int pass = (int) std::max<int64_t>(1, std::min<int64_t>(w.pass, cap / std::max<int64_t>(kb, 1)));
-        auto run_idx = [&](int row_off, int n, int32_t* sel_out) {
-            if (use_f16) {
+        static const bool tp_shard_idx = [] {
+            const char* e = std::getenv("MISTRAL5_TP_SHARD_IDX");
+            return !e || e[0] != '0';
+        }();
+        auto run_idx_local = [&](int row_off, int n, int32_t* sel_out) {
+            if (use_u8) {
+                uint8_t* s8 = reinterpret_cast<uint8_t*>(w.scores);
+                idx_scores_u8(w.qf + (size_t) row_off * H * g_.idx_dim, w.qw + (size_t) row_off * H, pos + row_off, n, H,
+                              g_.top_k, sc, kb, s8, kb, stream_);
+                idx_topk_u8(s8, kb, pos + row_off, n, g_.top_k, kb, sel_out, stream_);
+            } else if (use_f16) {
                 uint16_t* s16 = reinterpret_cast<uint16_t*>(w.scores);
                 idx_scores_f16(w.qf + (size_t) row_off * H * g_.idx_dim, w.qw + (size_t) row_off * H, pos + row_off, n, H,
                                g_.top_k, sc, kb, s16, kb, stream_);
@@ -468,6 +498,39 @@ void Session::sdsa(Work& w, const SdsaWeights& s, const SdsaCache& c, const floa
                            g_.top_k, sc, kb, w.scores, kb, stream_);
                 idx_topk(w.scores, kb, pos + row_off, n, g_.top_k, kb, sel_out, w.top_scr, stream_);
             }
+        };
+        auto run_idx = [&](int row_off, int n, int32_t* sel_out) {
+            if (m_.tp_active() && tp_shard_idx && segs_.empty() && kb > g_.top_k) {
+                if (!use_q8 && n >= 64) {
+                    // Prefill: row-parallel SDSA indexer across both ranks + INT32 all-reduce sum of selected indices.
+                    const int r_mid = (n / 2) & ~15;
+                    const int my_r0 = m_.tp_rank() == 0 ? 0 : r_mid;
+                    const int my_n = m_.tp_rank() == 0 ? r_mid : (n - r_mid);
+                    cudaMemsetAsync(sel_out, 0, (size_t) n * (size_t) g_.top_k * sizeof(int32_t), stream_);
+                    run_idx_local(row_off + my_r0, my_n, sel_out + (size_t) my_r0 * g_.top_k);
+                    m_.tp_all_reduce_i32(sel_out, (size_t) n * (size_t) g_.top_k, stream_);
+                    return;
+                }
+                if (use_q8 && kb > 8192 && g_.top_k <= 4096) {
+                    // Long-context decode: key-range-parallel SDSA indexer across both ranks + top-k merge.
+                    const int64_t kb_mid = ((kb / 2) + 63) & ~63LL;
+                    const int64_t k_start = m_.tp_rank() == 0 ? 0 : kb_mid;
+                    const int64_t k_end = m_.tp_rank() == 0 ? kb_mid : kb;
+                    const int64_t ld_loc = std::max(kb_mid, kb - kb_mid);
+                    const int64_t pack_floats = (int64_t) n * 4LL * g_.top_k;
+                    if ((int64_t) n * ld_loc + pack_floats <= w.score_cap) {
+                        float* pack_buf = w.scores + (size_t) n * (size_t) ld_loc;
+                        idx_scores_range(w.qf + (size_t) row_off * H * g_.idx_dim, w.qw + (size_t) row_off * H,
+                                         pos + row_off, n, H, g_.top_k, sc, k_start, k_end, w.scores, ld_loc, stream_);
+                        idx_topk_range_pack(w.scores, ld_loc, pos + row_off, n, g_.top_k, k_start, k_end, m_.tp_rank(),
+                                            sel_out, w.top_scr, pack_buf, stream_);
+                        m_.tp_all_reduce(pack_buf, (size_t) pack_floats, stream_);
+                        idx_merge_topk_pairs(pack_buf, pos + row_off, n, g_.top_k, sel_out, stream_);
+                        return;
+                    }
+                }
+            }
+            run_idx_local(row_off, n, sel_out);
         };
         static const bool e6_on = [] {
             const char* e = std::getenv("MISTRAL5_E6");
@@ -612,7 +675,8 @@ void Session::moe_reduce_and_up(Work& w, const MoeWeights& mw, int rows, float* 
         prompt_->bf16_preq_bf16(mw.lat_up.w, E, LT, rows, reinterpret_cast<uint16_t*>(out), E, stream_);
         return;
     }
-    m_.tp_all_reduce(sh_and_lat, (size_t) rows * (E + LT), stream_);
+    if (!prompt_rows(rows)) m_.tp_all_reduce_decode(sh_and_lat, (size_t) rows * (E + LT), stream_);
+    else m_.tp_all_reduce(sh_and_lat, (size_t) rows * (E + LT), stream_);
     bk::rms_norm_rows(sh_and_lat + (size_t) rows * E, mw.lat_norm, rows, LT, g_.rms_eps, w.latn, stream_);
     if (!prompt_rows(rows) && mw.lat_up.mx8.w) mx8(w, mw.lat_up.mx8, w.latn, rows, out);
     else bf16(mw.lat_up.w, E, LT, w.latn, rows, out, E);
@@ -663,18 +727,86 @@ void Session::decode_own(Work& w, const MoeWeights& mw, int rows) {
         const char* e = std::getenv("MISTRAL5_A37");
         return !e || e[0] != '0';
     }();
-    if (a37_on && zs_mode == 3 && rows <= 8 && LT == 768 && (g_.n_ff_exp == 4096 || g_.n_ff_exp == 2048) &&
+    const bool up_nm = ex.all_on_card() && ex.up_neuron_major();
+    if (a37_on && zs_mode == 3 && rows <= 16 && LT == 768 && (g_.n_ff_exp == 4096 || g_.n_ff_exp == 2048) &&
         g_.clamp == 16.f && cap_g == pairs) {
         zeroskip_a37_moe(w.ex_ptr, w.ex_wt_ptr, w.ex_start, w.ex_ng, w.ex_dst, w.ex_tok, pairs, w.exq, w.ex_scr,
-                         w.ex_act_ids, w.ex_act_cnt, w.ex_rows, stream_, g_.n_ff_exp);
+                         w.ex_act_ids, w.ex_act_cnt, w.ex_rows, stream_, up_nm, g_.n_ff_exp);
     } else if (zs_mode == 3) {
-        bk::native_expert_grouped_gu_only(L, w.ex_ptr, w.ex_start, w.ex_ng, w.ex_tok, cap_g, pairs, w.exq, w.ex_scr, stream_);
+        if (up_nm)
+            zeroskip_up_nm(w.ex_ptr, w.ex_start, w.ex_ng, w.ex_tok, cap_g, pairs, w.exq, w.ex_scr, stream_, g_.n_ff_exp);
+        else
+            bk::native_expert_grouped_gu_only(L, w.ex_ptr, w.ex_start, w.ex_ng, w.ex_tok, cap_g, pairs, w.exq, w.ex_scr, stream_);
         zeroskip_relu2_down(w.ex_wt_ptr, w.ex_start, w.ex_ng, w.ex_dst, cap_g, pairs, g_.clamp, w.ex_scr,
                             w.ex_act_ids, w.ex_act_cnt, w.ex_rows, stream_, g_.n_ff_exp);
     } else {
         bk::native_expert_grouped(L, w.ex_ptr, w.ex_start, w.ex_ng, w.ex_dst, w.ex_tok, cap_g, pairs, w.exq,
                                   w.ex_scr, w.ex_rows, stream_);
     }
+}
+
+void Session::decode_own_fused(Work& w, const MoeWeights& mw, int rows, float* out) {
+    const int LT = g_.n_latent, k = effective_moe_k(g_, mw.layer, rows);
+    TierExperts& ex = *m_.experts();
+    const int zs_mode = ex.all_on_card() ? ex.zeroskip_mode() : 0;
+    bk::native_quantize_q8_1(w.lat, w.exq, LT, rows, stream_);
+    bk::moe_plan(w.ids, rows, k, g_.n_expert, ex.tab(mw.layer), w.ex_ptr, w.ex_start, w.ex_ng, w.ex_dst, w.ex_tok, stream_,
+                 nullptr, nullptr, nullptr, zs_mode ? ex.wt_tab(mw.layer) : nullptr, zs_mode ? w.ex_wt_ptr : nullptr);
+    const int pairs = rows * k;
+    const int cap_g = std::min(pairs, g_.n_expert);
+    static const bool a37_on = [] {
+        const char* e = std::getenv("MISTRAL5_A37");
+        return !e || e[0] != '0';
+    }();
+    const bool up_nm = ex.all_on_card() && ex.up_neuron_major();
+    if (a37_on && zs_mode == 3 && rows <= 16 && LT == 768 && (g_.n_ff_exp == 4096 || g_.n_ff_exp == 2048) &&
+        g_.clamp == 16.f && cap_g == pairs) {
+        zeroskip_a37_moe_combine_q8(w.ex_ptr, w.ex_wt_ptr, w.ex_start, w.ex_ng, w.ex_dst, w.ex_tok, rows, k, w.exq, w.ex_scr,
+                                    w.ex_act_ids, w.ex_act_cnt, w.rw, mw.lat_norm, g_.rms_eps, w.exq, stream_, up_nm, g_.n_ff_exp);
+    } else {
+        if (zs_mode == 3) {
+            if (up_nm)
+                zeroskip_up_nm(w.ex_ptr, w.ex_start, w.ex_ng, w.ex_tok, cap_g, pairs, w.exq, w.ex_scr, stream_, g_.n_ff_exp);
+            else {
+                bk::NativeExpertLayout L = bk::native_expert_layout(39, 39, LT, g_.n_ff_exp);
+                bk::native_expert_gateless(L, g_.clamp);
+                bk::native_expert_grouped_gu_only(L, w.ex_ptr, w.ex_start, w.ex_ng, w.ex_tok, cap_g, pairs, w.exq, w.ex_scr, stream_);
+            }
+            zeroskip_relu2_down(w.ex_wt_ptr, w.ex_start, w.ex_ng, w.ex_dst, cap_g, pairs, g_.clamp, w.ex_scr,
+                                w.ex_act_ids, w.ex_act_cnt, w.ex_rows, stream_, g_.n_ff_exp);
+        } else {
+            bk::NativeExpertLayout L = bk::native_expert_layout(39, 39, LT, g_.n_ff_exp);
+            bk::native_expert_gateless(L, g_.clamp);
+            bk::native_expert_grouped(L, w.ex_ptr, w.ex_start, w.ex_ng, w.ex_dst, w.ex_tok, cap_g, pairs, w.exq,
+                                      w.ex_scr, w.ex_rows, stream_);
+        }
+        latent_combine_q8(w.ex_rows, w.rw, rows, k, LT, mw.lat_norm, g_.rms_eps, w.exq, stream_);
+    }
+    mx8_xq(mw.lat_up.mx8, w.exq, rows, out);
+}
+
+void Session::decode_own_tp_sum(Work& w, const MoeWeights& mw, int rows, float* lat_partial) {
+    const int LT = g_.n_latent, k = effective_moe_k(g_, mw.layer, rows);
+    TierExperts& ex = *m_.experts();
+    const int zs_mode = ex.all_on_card() ? ex.zeroskip_mode() : 0;
+    const int pairs = rows * k;
+    const int cap_g = std::min(pairs, g_.n_expert);
+    static const bool a37_on = [] {
+        const char* e = std::getenv("MISTRAL5_A37");
+        return !e || e[0] != '0';
+    }();
+    const bool up_nm = ex.all_on_card() && ex.up_neuron_major();
+    if (a37_on && zs_mode == 3 && rows <= 16 && LT == 768 && (g_.n_ff_exp == 4096 || g_.n_ff_exp == 2048) &&
+        g_.clamp == 16.f && cap_g == pairs) {
+        bk::native_quantize_q8_1(w.lat, w.exq, LT, rows, stream_);
+        bk::moe_plan(w.ids, rows, k, g_.n_expert, ex.tab(mw.layer), w.ex_ptr, w.ex_start, w.ex_ng, w.ex_dst, w.ex_tok, stream_,
+                     nullptr, nullptr, nullptr, ex.wt_tab(mw.layer), w.ex_wt_ptr);
+        zeroskip_a37_moe_sum(w.ex_ptr, w.ex_wt_ptr, w.ex_start, w.ex_ng, w.ex_dst, w.ex_tok, rows, k, w.exq, w.ex_scr,
+                             w.ex_act_ids, w.ex_act_cnt, w.rw, lat_partial, stream_, up_nm, g_.n_ff_exp);
+        return;
+    }
+    decode_own(w, mw, rows);
+    latent_sum(w.ex_rows, w.rw, rows, k, LT, lat_partial, stream_);
 }
 
 // A window's squared ReLU in place, its q8_1 codes in w.xq for the product after it.
@@ -809,6 +941,7 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int o
                 }
             }
             if (bf16_upd) m_.tp_all_reduce_bf16(reinterpret_cast<uint16_t*>(w.upd), (size_t) rows * E, stream_);
+            else if (!prompt_rows(rows)) m_.tp_all_reduce_decode(w.upd, (size_t) rows * E, stream_);
             else m_.tp_all_reduce(w.upd, (size_t) rows * E, stream_);
             pend = {w.upd, nullptr, b.ffn.write, b.ffn.retain};
             continue;
@@ -816,6 +949,8 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int o
         const bool mixer_preq = pfuse;
         const bool idx_q_fused = fuse_idx_q && b.b.kind == Kind::Sdsa && b.sdsa.idx_q.mx8_lt != nullptr;
         const bool xa_unused = b.b.kind == Kind::Gdp || idx_q_fused;
+        bool side_finish = false;
+        bool tp_side_done = false;
         if (b.moe.layer >= 0) {
             void* lat_xq = (!prompt_rows(rows) && b.moe.lat_down.mx8.w) ? w.lat_xq : nullptr;
             if (pfuse) {
@@ -843,6 +978,17 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int o
             } else {
                 step({b.moe.read, b.moe.norm, w.xr, lat_xq}, {b.attn.read, b.attn_norm, w.xa, xq}, 2);
             }
+            static const bool moe_decode_fuse = [] {
+                if (const char* e = std::getenv("MISTRAL5_MOE_DECODE_FUSE")) return e[0] != '0';
+                int d = 0, maj = 0, min = 0;
+                return cudaGetDevice(&d) == cudaSuccess &&
+                       cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, d) == cudaSuccess &&
+                       cudaDeviceGetAttribute(&min, cudaDevAttrComputeCapabilityMinor, d) == cudaSuccess &&
+                       maj == 12 && min == 1;
+            }();
+            side_finish = !m_.tp_active() && fork && moe_decode_fuse && m_.experts()->all_on_card() &&
+                          b.moe.lat_up.mx8.w != nullptr && g_.n_latent == 768;
+            tp_side_done = m_.tp_side_reduce_on() && fork && m_.experts()->all_on_card();
             if (fork) {
                 const bool route_first = !m_.experts()->all_on_card();
                 if (route_first) moe_route(w, b.moe, w.xr, rows, true);
@@ -851,9 +997,30 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int o
                 std::swap(stream_, side_);
                 {
                     const bk::PdlScope pdl(true, true);
-                    if (route_first) decode_own(w, b.moe, rows);
-                    else moe_start(w, b.moe, w.xr, rows, true);
-                    if (m_.tp_active()) moe_sum_only(w, b.moe, rows, true, w.upd + (size_t) rows * E, stream_);
+                    if (route_first) {
+                        decode_own(w, b.moe, rows);
+                        if (m_.tp_active()) moe_sum_only(w, b.moe, rows, true, w.upd + (size_t) rows * E, stream_);
+                    } else if (side_finish) {
+                        moe_route(w, b.moe, w.xr, rows, true);
+                        decode_own_fused(w, b.moe, rows, w.routed);
+                    } else if (tp_side_done) {
+                        // Overlap routed-expert collective + lat_norm + lat_up directly on side_ using disjoint w.latn/w.exq.
+                        moe_route(w, b.moe, w.xr, rows, true);
+                        decode_own_tp_sum(w, b.moe, rows, w.latn);
+                        m_.tp_side_all_reduce_decode(w.latn, (size_t) rows * g_.n_latent, stream_);
+                        bk::rms_norm_rows(w.latn, b.moe.lat_norm, rows, g_.n_latent, eps, w.lat, stream_);
+                        if (b.moe.lat_up.mx8.w) {
+                            bk::native_quantize_q8_1(w.lat, w.exq, g_.n_latent, rows, stream_);
+                            mx8_xq(b.moe.lat_up.mx8, w.exq, rows, w.routed);
+                        } else {
+                            bf16(b.moe.lat_up.w, E, g_.n_latent, w.lat, rows, w.routed, E);
+                        }
+                    } else if (m_.tp_active()) {
+                        moe_route(w, b.moe, w.xr, rows, true);
+                        decode_own_tp_sum(w, b.moe, rows, w.upd + (size_t) rows * E);
+                    } else {
+                        moe_start(w, b.moe, w.xr, rows, true);
+                    }
                 }
                 std::swap(stream_, side_);
                 cudaEventRecord(join_ev_, side_);
@@ -876,19 +1043,45 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int o
                     prompt_->aux_route_preq_lo(router_bf16_single ? nullptr : reinterpret_cast<const uint16_t*>(w.xr), rows,
                                                b.moe.router.w, b.moe.bias, ra, b.moe.lat_down.w, w.rlog, w.ids, w.rw, w.lat);
                     prompt_->latent(w.lat, rows, aux);
-                    prompt_->experts(b.moe.layer, w.ids, rows, w.ex_rows, aux);
+                    static const bool ex_rows_bf16 = [] {
+                        if (const char* e = std::getenv("MISTRAL5_EX_ROWS_BF16")) return e[0] != '0';
+                        int d = 0, maj = 0, min = 0;
+                        return cudaGetDevice(&d) == cudaSuccess &&
+                               cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, d) == cudaSuccess &&
+                               cudaDeviceGetAttribute(&min, cudaDevAttrComputeCapabilityMinor, d) == cudaSuccess &&
+                               maj == 12 && min == 1;
+                    }();
+                    // At rows > 512, FP32 w.ex_rows (>15 MiB) evicts GB10's 24 MiB L2; BF16 halves R+W traffic with no range risk.
+                    const bool use_ex_bf16 = ex_rows_bf16 && rows > 512;
                     if (m_.tp_active()) {
-                        if (bf16_upd) {
-                            uint16_t* lat_dst = (stream_k2 && xa_unused)
-                                                    ? (reinterpret_cast<uint16_t*>(w.xa) + (size_t) rows * E)
-                                                    : (reinterpret_cast<uint16_t*>(w.upd) + (size_t) rows * E);
-                            latent_sum_bf16(w.ex_rows, w.rw, rows, g_.n_used, g_.n_latent, lat_dst, aux);
+                        uint16_t* lat_dst16 = (stream_k2 && xa_unused)
+                                                  ? (reinterpret_cast<uint16_t*>(w.xa) + (size_t) rows * E)
+                                                  : (reinterpret_cast<uint16_t*>(w.upd) + (size_t) rows * E);
+                        if (use_ex_bf16) {
+                            uint16_t* ex_b = reinterpret_cast<uint16_t*>(w.ex_rows);
+                            prompt_->experts_bf16(b.moe.layer, w.ids, rows, ex_b, aux);
+                            if (bf16_upd)
+                                latent_sum_bf16_from_bf16(ex_b, w.rw, rows, g_.n_used, g_.n_latent, lat_dst16, aux);
+                            else
+                                latent_sum_from_bf16(ex_b, w.rw, rows, g_.n_used, g_.n_latent, w.upd + (size_t) rows * E, aux);
                         } else {
-                            latent_sum(w.ex_rows, w.rw, rows, g_.n_used, g_.n_latent, w.upd + (size_t) rows * E, aux);
+                            prompt_->experts(b.moe.layer, w.ids, rows, w.ex_rows, aux);
+                            if (bf16_upd)
+                                latent_sum_bf16(w.ex_rows, w.rw, rows, g_.n_used, g_.n_latent, lat_dst16, aux);
+                            else
+                                latent_sum(w.ex_rows, w.rw, rows, g_.n_used, g_.n_latent, w.upd + (size_t) rows * E, aux);
                         }
                     } else {
-                        latent_combine_bf16(w.ex_rows, w.rw, rows, g_.n_used, g_.n_latent, b.moe.lat_norm, eps,
-                                            prompt_->aux_xb_buf(), aux);
+                        if (use_ex_bf16) {
+                            uint16_t* ex_b = reinterpret_cast<uint16_t*>(w.ex_rows);
+                            prompt_->experts_bf16(b.moe.layer, w.ids, rows, ex_b, aux);
+                            latent_combine_bf16_from_bf16(ex_b, w.rw, rows, g_.n_used, g_.n_latent, b.moe.lat_norm, eps,
+                                                          prompt_->aux_xb_buf(), aux);
+                        } else {
+                            prompt_->experts(b.moe.layer, w.ids, rows, w.ex_rows, aux);
+                            latent_combine_bf16(w.ex_rows, w.rw, rows, g_.n_used, g_.n_latent, b.moe.lat_norm, eps,
+                                                prompt_->aux_xb_buf(), aux);
+                        }
                         if (bf16_upd) prompt_->aux_bf16_preq_bf16(b.moe.lat_up.w, E, g_.n_latent, rows,
                                                                   reinterpret_cast<uint16_t*>(w.routed), E);
                         else prompt_->aux_bf16_preq(b.moe.lat_up.w, E, g_.n_latent, rows, w.routed, E);
@@ -925,6 +1118,7 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int o
         if (b.b.kind == Kind::Gdp) gdp(w, b, rows, window, mixer_preq || xq != nullptr, bf16_upd);
         else sdsa(w, b.sdsa, caches_[(size_t) b.state], w.xa, rows, pos, keys, w.upd, mixer_preq || xq != nullptr, b.state, bf16_upd, idx_q_fused);
         if (bf16_upd) m_.tp_all_reduce_bf16(reinterpret_cast<uint16_t*>(w.upd), (size_t) rows * E, stream_);
+        else if (!prompt_rows(rows)) m_.tp_all_reduce_decode(w.upd, (size_t) rows * E, stream_);
         else m_.tp_all_reduce(w.upd, (size_t) rows * E, stream_);
         pend = {w.upd, nullptr, b.attn.write, b.attn.retain};
         if (b.moe.layer < 0) continue;
@@ -945,25 +1139,31 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int o
             step({b.ffn.read, b.ffn_norm, w.xf, xq}, {}, 1);
             shared_expert(w, b.moe, w.xf, rows, w.upd, xq != nullptr);
         }
-        if (fork) cudaStreamWaitEvent(stream_, join_ev_, 0);
-        if (prompt_fork) {
-            cudaStreamWaitEvent(stream_, prompt_->join_ev(), 0);
-            if (m_.tp_active()) {
-                if (stream_k2 && !xa_unused) {
-                    cudaMemcpyAsync(reinterpret_cast<uint16_t*>(w.xa) + (size_t) rows * E,
-                                    reinterpret_cast<const uint16_t*>(w.upd) + (size_t) rows * E,
-                                    (size_t) rows * g_.n_latent * sizeof(uint16_t), cudaMemcpyDeviceToDevice, stream_);
-                }
-                moe_reduce_and_up(w, b.moe, rows, stream_k2 ? w.xa : w.upd, w.routed, bf16_upd);
-            }
+        if (tp_side_done) {
+            // Reduce shared_expert output concurrently while side_ finishes lat_up, then wait on join_ev_.
+            m_.tp_all_reduce_decode(w.upd, (size_t) rows * E, stream_);
+            cudaStreamWaitEvent(stream_, join_ev_, 0);
         } else {
-            const BlockWeights* nb = bi + 1 < blocks.size() ? &blocks[bi + 1] : nullptr;
-            const Mx8* warm = !nb ? nullptr : nb->b.kind == Kind::Gdp ? &nb->gdp.in : nb->b.kind == Kind::Mlp ? &nb->up : &nb->sdsa.qkv;
-            if (m_.tp_active()) {
-                if (!fork) moe_sum_only(w, b.moe, rows, true, w.upd + (size_t) rows * E, stream_, warm);
-                moe_reduce_and_up(w, b.moe, rows, w.upd, w.routed);
-            } else {
-                moe_finish(w, b.moe, rows, true, w.routed, warm);
+            if (fork) cudaStreamWaitEvent(stream_, join_ev_, 0);
+            if (prompt_fork) {
+                cudaStreamWaitEvent(stream_, prompt_->join_ev(), 0);
+                if (m_.tp_active()) {
+                    if (stream_k2 && !xa_unused) {
+                        cudaMemcpyAsync(reinterpret_cast<uint16_t*>(w.xa) + (size_t) rows * E,
+                                        reinterpret_cast<const uint16_t*>(w.upd) + (size_t) rows * E,
+                                        (size_t) rows * g_.n_latent * sizeof(uint16_t), cudaMemcpyDeviceToDevice, stream_);
+                    }
+                    moe_reduce_and_up(w, b.moe, rows, stream_k2 ? w.xa : w.upd, w.routed, bf16_upd);
+                }
+            } else if (!side_finish) {
+                const BlockWeights* nb = bi + 1 < blocks.size() ? &blocks[bi + 1] : nullptr;
+                const Mx8* warm = !nb ? nullptr : nb->b.kind == Kind::Gdp ? &nb->gdp.in : nb->b.kind == Kind::Mlp ? &nb->up : &nb->sdsa.qkv;
+                if (m_.tp_active()) {
+                    if (!fork) moe_sum_only(w, b.moe, rows, true, w.upd + (size_t) rows * E, stream_, warm);
+                    moe_reduce_and_up(w, b.moe, rows, w.upd, w.routed);
+                } else {
+                    moe_finish(w, b.moe, rows, true, w.routed, warm);
+                }
             }
         }
         if (stream_k2) {
@@ -984,30 +1184,38 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int o
             cudaMemcpyAsync(sg.s->tap_, w.hn + (size_t) (sg.row0 + sg.rows - take) * E, (size_t) take * E * 4,
                             cudaMemcpyDeviceToDevice, stream_);
         }
-        if (head > 0) {
-            if (use_vhead && m_.head_vproxy() && m_.vhead_ws() &&
-                bk::mx_vhead_supported(E, (int) m_.head().rows, rows)) {
-                bk::native_quantize_q8_1(w.hn, w.xq, E, rows, stream_);
-                bk::mx_vhead(m_.head_vproxy(), m_.head().w, w.xq, m_.batch().logits, E, (int) m_.head().rows, rows,
-                             m_.vhead_ws(), stream_);
-            } else {
-                mx8(w, m_.head(), w.hn, rows, m_.batch().logits);
-            }
-        }
+        if (head > 0) run_head(w, w.hn, rows, m_.batch().logits, use_vhead);
         return;
     }
     if (window) cudaMemcpyAsync(tap_, w.hn, (size_t) rows * E * 4, cudaMemcpyDeviceToDevice, stream_);
-    if (head > 0) {
-        const float* hx = w.hn + (size_t) (rows - head) * E;
-        if (use_vhead && m_.head_vproxy() && m_.vhead_ws() &&
-            bk::mx_vhead_supported(E, (int) m_.head().rows, head)) {
-            bk::native_quantize_q8_1(hx, w.xq, E, head, stream_);
-            bk::mx_vhead(m_.head_vproxy(), m_.head().w, w.xq, logits_, E, (int) m_.head().rows, head, m_.vhead_ws(),
-                         stream_);
+    if (head > 0) run_head(w, w.hn + (size_t) (rows - head) * E, head, logits_, use_vhead);
+}
+
+void Session::run_head(Work& w, const float* hx, int rows, float* out_logits, bool use_vhead) {
+    const int E = g_.n_embd, V = g_.n_vocab;
+    const int n_local = (int) m_.head().rows;
+    if (!m_.head_sharded()) {
+        if (use_vhead && m_.head_vproxy() && m_.vhead_ws() && bk::mx_vhead_supported(E, n_local, rows)) {
+            bk::native_quantize_q8_1(hx, w.xq, E, rows, stream_);
+            bk::mx_vhead(m_.head_vproxy(), m_.head().w, w.xq, out_logits, E, n_local, rows, m_.vhead_ws(), stream_);
         } else {
-            mx8(w, m_.head(), hx, head, logits_);
+            mx8(w, m_.head(), hx, rows, out_logits);
         }
+        return;
     }
+    if (use_vhead && m_.head_vproxy() && m_.vhead_ws() && bk::mx_vhead_supported(E, n_local, rows)) {
+        bk::native_quantize_q8_1(hx, w.xq, E, rows, stream_);
+        bk::mx_vhead(m_.head_vproxy(), m_.head().w, w.xq, m_.head_local(), E, n_local, rows, m_.vhead_ws(), stream_);
+        bk::mx_vhead_pack_topk64(m_.head_local(), n_local, rows, m_.tp_rank() * n_local, m_.tp_rank(), m_.vhead_pack(),
+                                 stream_);
+        m_.tp_all_reduce(m_.vhead_pack(), (size_t) rows * bk::kMxVheadPackFloatsPerCol, stream_);
+        if (out_logits) bk::mx_vhead_scatter_merged(m_.vhead_pack(), rows, V, out_logits, stream_);
+        return;
+    }
+    mx8(w, m_.head(), hx, rows, m_.head_local());
+    float* dst = out_logits ? out_logits : logits_;
+    bk::mx_head_pack_shard(m_.head_local(), n_local, rows, m_.tp_rank(), dst, stream_);
+    m_.tp_all_reduce(dst, (size_t) rows * (size_t) V, stream_);
 }
 
 const int32_t* Session::draw(const model::DecodeRequest& r, int t0, int rows, cudaStream_t st, std::string& err) {

@@ -82,12 +82,14 @@ bool Session::tp_forward(const int32_t* tokens, int rows, int64_t pos0, const fl
     stage(w_, tokens, rows, pos0);
     const int64_t keys = keys_of(pos0 + rows - 1);
     lookups_ += (int64_t) rows * g_.n_used * g_.n_moe;
+    const int head = m_.head_sharded() ? (int) ((key >> 8) & 0xffu) : 0;
+    const bool use_vhead = m_.head_sharded() && (((key >> 56) & 1ull) != 0);
     bool ok = true;
     try {
         const bk::PdlScope pdl(true, true);
         if (host_embeds) {
             replicate_streams(w_.hn, rows, g_.n_embd, w_.streams, stream_);
-            body(w_, rows, /*head=*/0, keys, true, -1, false);
+            body(w_, rows, head, keys, true, -1, use_vhead);
         } else if (gmode == TpGraphMode::Replay) {
             const auto it = graphs_.find(key);
             if (it == graphs_.end()) {
@@ -98,13 +100,13 @@ bool Session::tp_forward(const int32_t* tokens, int rows, int64_t pos0, const fl
             }
         } else if (gmode == TpGraphMode::Direct) {
             embed_streams(m_.embedding(), w_.io, rows, g_.n_embd, w_.streams, stream_);
-            body(w_, rows, /*head=*/0, keys, true, -1, false);
+            body(w_, rows, head, keys, true, -1, use_vhead);
         } else {
             core::CapturedGraph gr;
             ok = gr.begin(stream_, err);
             if (ok) {
                 embed_streams(m_.embedding(), w_.io, rows, g_.n_embd, w_.streams, stream_);
-                body(w_, rows, /*head=*/0, keys, true, -1, false);
+                body(w_, rows, head, keys, true, -1, use_vhead);
                 ok = gr.end(stream_, err) && gr.launch(stream_, err);
             }
             if (ok) graphs_.emplace(key, std::move(gr));
@@ -169,7 +171,17 @@ bool Session::tp_prefill_pass(int64_t pos0, int rows, int R, int S, const int32_
                 else
                     stream_step(w.streams, nullptr, nullptr, nullptr, nullptr, g_.max_forget, &read, 1, g_.rms_eps, n, E, stream_);
             }
-            if (skip_mtp || !m_.mtp()) continue;
+            if (skip_mtp) {
+                if (m_.head_sharded()) {
+                    const int max_step = std::min(kRows, 8);
+                    for (int i = 0; i < n; i += max_step) {
+                        const int m = std::min(max_step, n - i);
+                        run_head(w, w.hn + (size_t) i * E, m, logits_, false);
+                    }
+                }
+                continue;
+            }
+            if (!m_.mtp()) continue;
             std::vector<int32_t> next((size_t) n);
             for (int i = 0; i < n; ++i) next[(size_t) i] = tk ? tk[i] : g_.img_token;
             if (p0 > 0 && mtp_next_ == p0 - 1) {
@@ -273,7 +285,8 @@ bool Session::tp_draft_batch(Session* const* all_sessions, int total_slots, int 
 }
 
 bool Session::tp_batch_decode(Session* const* all_sessions, int total_slots, int total_rows, const TpBatchSeg* segs,
-                              int seg_count, const int32_t* tokens, const int32_t* positions, std::string& err) {
+                              int seg_count, const int32_t* tokens, const int32_t* positions, TpGraphMode gmode,
+                              uint64_t gid, bool any_head, bool use_vhead, std::string& err) {
     BatchScratch& b = m_.batch();
     if (total_rows > b.w.R) {
         err = "TP worker batch rows " + std::to_string(total_rows) + " exceed capacity " + std::to_string(b.w.R);
@@ -301,12 +314,33 @@ bool Session::tp_batch_decode(Session* const* all_sessions, int total_slots, int
     cudaMemcpyAsync(b.w.io, io, (size_t) 2 * b.w.R * 4, cudaMemcpyHostToDevice, stream_);
     stage_row_kv(slot, false);
     cudaEventRecord(b.stage_ev[slot], stream_);
+    const int head = (m_.head_sharded() && any_head) ? total_rows : 0;
+    const bool vh = m_.head_sharded() && use_vhead;
     bool ok = check(err);
     if (ok) {
         try {
             const bk::PdlScope pdl(true, true);
-            embed_streams(m_.embedding(), b.w.io, total_rows, g_.n_embd, b.w.streams, stream_);
-            body(b.w, total_rows, /*head=*/0, 0, true, -1, false);
+            if (gmode == TpGraphMode::Replay) {
+                const auto it = b.tp_graphs.find(gid);
+                if (it == b.tp_graphs.end()) {
+                    err = "TP worker missing captured batch graph " + std::to_string(gid);
+                    ok = false;
+                } else {
+                    ok = it->second.launch(stream_, err);
+                }
+            } else if (gmode == TpGraphMode::Direct) {
+                embed_streams(m_.embedding(), b.w.io, total_rows, g_.n_embd, b.w.streams, stream_);
+                body(b.w, total_rows, head, 0, true, -1, vh);
+            } else {
+                core::CapturedGraph gr;
+                ok = gr.begin(stream_, err);
+                if (ok) {
+                    embed_streams(m_.embedding(), b.w.io, total_rows, g_.n_embd, b.w.streams, stream_);
+                    body(b.w, total_rows, head, 0, true, -1, vh);
+                    ok = gr.end(stream_, err) && gr.launch(stream_, err);
+                }
+                if (ok) b.tp_graphs.emplace(gid, std::move(gr));
+            }
         } catch (const std::exception& e) {
             err = e.what();
             ok = false;
@@ -366,6 +400,17 @@ bool Session::tp_batch_prompt(Session* const* all_sessions, int total_slots, int
                 embed_streams(m_.embedding(), w.io, total_rows, g_.n_embd, w.streams, stream_);
             prompt_->start(stream_);
             body(w, total_rows, /*head=*/0, 0, false);
+            if (m_.head_sharded()) {
+                const int E = g_.n_embd;
+                for (int i = 0; i < seg_count; ++i) {
+                    const int h = segs[i].head;
+                    if (h <= 0) continue;
+                    Session* s = all_sessions[segs[i].slot];
+                    const Seg& sg = segs_[(size_t) i];
+                    const float* hx = w.hn + (size_t) (sg.row0 + sg.rows - h) * E;
+                    run_head(m_.batch().w, hx, h, s->logits_, false);
+                }
+            }
         } catch (const std::exception& e) {
             err = e.what();
             ok = false;
@@ -393,12 +438,29 @@ bool Session::tp_batch_prompt(Session* const* all_sessions, int total_slots, int
     return ok && check(err);
 }
 
+bool Session::tp_exact_head(int row0, int n_rows, bool from_end, std::string& err) {
+    if (!m_.head_sharded()) return true;
+    const int off = from_end ? (win_rows_ - n_rows) : row0;
+    if (!tap_ || off < 0 || off + n_rows > kRows) {
+        err = "TP worker invalid exact_head range";
+        return false;
+    }
+    try {
+        run_head(w_, tap_ + (size_t) off * (size_t) g_.n_embd, n_rows, logits_, false);
+    } catch (const std::exception& e) {
+        err = e.what();
+        return false;
+    }
+    return check(err);
+}
+
 bool Session::tp_save_running(int64_t pos, std::vector<uint8_t>& out, std::string& err) {
     if (pos < 0 || stale_ || backed_ == 0) {
         err = "TP worker has no valid running state at pos " + std::to_string((long long) pos);
         return false;
     }
     if (!prompt_end(err) || !settle(pos, err)) return false;
+    normalize_gconv();
     if (cudaStreamSynchronize(stream_) != cudaSuccess) {
         err = "TP worker stream sync failed during save_running";
         return false;
@@ -534,6 +596,13 @@ int Mistral5Model::run_tensor_worker(std::vector<std::unique_ptr<model::ModelSes
             }
             case TpOp::HistoryFlush: {
                 batch_->hist.on = false;
+                if (h.flags != 0) {
+                    batch_->hist.items.clear();
+                    batch_->hist.tok.clear();
+                    batch_->hist.pos.clear();
+                    batch_->hist.rows = 0;
+                    break;
+                }
                 if (!raw_sessions[0]->tp_history_flush(err)) {
                     basalt::log::error("basalt mistral5", "TP worker history_flush failed: %s", err.c_str());
                     return 1;
@@ -654,7 +723,8 @@ int Mistral5Model::run_tensor_worker(std::vector<std::unique_ptr<model::ModelSes
                 const auto* tokens = reinterpret_cast<const int32_t*>(raw_buf.data() + seg_b);
                 const auto* positions = reinterpret_cast<const int32_t*>(raw_buf.data() + seg_b + tok_b);
                 if (!s.tp_batch_decode(raw_sessions.data(), (int) raw_sessions.size(), total_rows, segs, nseg, tokens,
-                                       positions, err)) {
+                                       positions, static_cast<TpGraphMode>(h.flags & 0x03u), (uint64_t) h.pos,
+                                       (h.flags & 0x04u) != 0, (h.flags & 0x08u) != 0, err)) {
                     basalt::log::error("basalt mistral5", "TP worker batch_decode failed: %s", err.c_str());
                     return 1;
                 }
@@ -719,6 +789,13 @@ int Mistral5Model::run_tensor_worker(std::vector<std::unique_ptr<model::ModelSes
                 if (!r.ok()) basalt::log::warn("basalt mistral5", "TP worker set_low_memory failed: %s", r.message.c_str());
                 const uint8_t ack = r.ok() ? 1 : 0;
                 if (!tp_.send_raw(&ack, 1, err)) return 1;
+                break;
+            }
+            case TpOp::ExactHead: {
+                if (!s.tp_exact_head((int) h.pos, (int) h.aux, h.flags == 0, err)) {
+                    basalt::log::error("basalt mistral5", "TP worker exact_head failed: %s", err.c_str());
+                    return 1;
+                }
                 break;
             }
             case TpOp::Quit:

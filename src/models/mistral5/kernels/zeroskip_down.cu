@@ -2,6 +2,7 @@
 // kernels for Clamped-ReLU^2 MoE experts (n_latent = 768, n_ff_exp = 4096 at TP=1 or 2048 at TP=2).
 #include "basalt/models/mistral5/kernels.hpp"
 #include "basalt/kernels/pdl.hpp"
+#include "q8_1_put.cuh"
 
 #include <cuda_fp16.h>
 #include <cuda_fp4.h>
@@ -69,12 +70,13 @@ __global__ void store_mx4(const unsigned long long* blobs, size_t off, const uin
     }
 }
 
-template <int Nff>
+template <int Nff, bool SPLIT_K2 = false>
 __global__ void __launch_bounds__(512)
 relu2_compact_groups_kernel(const float* __restrict__ gate, const float* __restrict__ up,
-                            const int32_t* __restrict__ grp_start, const int32_t* __restrict__ n_groups,
-                            float cap, float* __restrict__ h_compact,
-                            uint16_t* __restrict__ active_ids, int32_t* __restrict__ active_cnt) {
+                                            const int32_t* __restrict__ grp_start, const int32_t* __restrict__ n_groups,
+                                            float cap, float* __restrict__ h_compact,
+                                            uint16_t* __restrict__ active_ids, int32_t* __restrict__ active_cnt,
+                                            int np_stride = 0) {
     kernels::pdl_wait();
     const int g = (int) blockIdx.x;
     if (g >= *n_groups) return;
@@ -106,11 +108,16 @@ relu2_compact_groups_kernel(const float* __restrict__ gate, const float* __restr
 
         bool any_pos = false;
         float hv_small[4];
+        auto load_u = [&](int el) -> float {
+            const size_t idx = (size_t) (e0 + el) * (Nff / 2) + c;
+            if constexpr (SPLIT_K2) return src[idx] + src[idx + (size_t) np_stride * (Nff / 2)];
+            else return src[idx];
+        };
         if (ne <= 4) {
 #pragma unroll
             for (int el = 0; el < 4; ++el) {
                 if (el < ne) {
-                    const float u = src[(size_t) (e0 + el) * (Nff / 2) + c];
+                    const float u = load_u(el);
                     if (u > 0.0f) {
                         const float t = cap * tanhf(u * inv_cap);
                         hv_small[el] = t * t;
@@ -122,7 +129,7 @@ relu2_compact_groups_kernel(const float* __restrict__ gate, const float* __restr
             }
         } else {
             for (int el = 0; el < ne; ++el) {
-                if (src[(size_t) (e0 + el) * (Nff / 2) + c] > 0.0f) {
+                if (load_u(el) > 0.0f) {
                     any_pos = true;
                     break;
                 }
@@ -156,7 +163,7 @@ relu2_compact_groups_kernel(const float* __restrict__ gate, const float* __restr
                     if (el < ne) dst[el] = hv_small[el];
             } else {
                 for (int el = 0; el < ne; ++el) {
-                    const float u = src[(size_t) (e0 + el) * (Nff / 2) + c];
+                    const float u = load_u(el);
                     if (u > 0.0f) {
                         const float t = cap * tanhf(u * inv_cap);
                         dst[el] = t * t;
@@ -486,6 +493,7 @@ a37_split_k(const unsigned long long* __restrict__ grp_wt_ptr,
             if (has3) reduce_and_store(ent_dst[e0 + eb + 3], d0, d1, d2, d3, d4, d5, d6, d7);
         }
     }
+    kernels::pdl_launch_dependents();
 }
 
 __global__ void a37_join_k(const float* partial, float* out) {
@@ -494,6 +502,81 @@ __global__ void a37_join_k(const float* partial, float* out) {
     float val = partial[e * 4 * kLat + c];
     for (int i = 1; i < 4; i++) val += partial[(e * 4 + i) * kLat + c];
     out[e * kLat + c] = val;
+    kernels::pdl_launch_dependents();
+}
+
+__global__ void __launch_bounds__(256)
+a37_join_combine_q8_kernel(const float* __restrict__ partial, const float* __restrict__ rw, int k,
+                           const float* __restrict__ norm, float eps, Q81* __restrict__ out_q8) {
+    kernels::pdl_wait();
+    const int r = blockIdx.x, tid = threadIdx.x;
+    constexpr int kMaxK = 16;
+    float wj[kMaxK];
+#pragma unroll
+    for (int j = 0; j < kMaxK; ++j) wj[j] = j < k ? rw[(size_t) r * k + j] : 0.f;
+    float vals[3];
+    float ss = 0.f;
+#pragma unroll
+    for (int m = 0; m < 3; ++m) {
+        const int c = m * 256 + tid;
+        float v = 0.f;
+        for (int j = 0; j < k; ++j) {
+            const size_t e = (size_t) r * k + j;
+            const float p0 = partial[(e * 4 + 0) * kLat + c];
+            const float p1 = partial[(e * 4 + 1) * kLat + c];
+            const float p2 = partial[(e * 4 + 2) * kLat + c];
+            const float p3 = partial[(e * 4 + 3) * kLat + c];
+            v += wj[j] * ((p0 + p1) + (p2 + p3));
+        }
+        vals[m] = v;
+        ss += v * v;
+    }
+    __shared__ float part[8];
+#pragma unroll
+    for (int o = 16; o; o >>= 1) ss += __shfl_xor_sync(0xffffffffu, ss, o);
+    if ((tid & 31) == 0) part[tid >> 5] = ss;
+    __syncthreads();
+    if (tid == 0) {
+        float t = 0.f;
+        for (int w = 0; w < 8; ++w) t += part[w];
+        part[0] = 1.0f / sqrtf(t / (float) kLat + eps);
+    }
+    __syncthreads();
+    const float inv = part[0];
+    Q81* oq = out_q8 + (size_t) r * (kLat / 32);
+#pragma unroll
+    for (int m = 0; m < 3; ++m) {
+        const int c = m * 256 + tid;
+        q8_1_put(vals[m] * inv * norm[c], oq, c);
+    }
+    kernels::pdl_launch_dependents();
+}
+
+__global__ void __launch_bounds__(256)
+a37_join_sum_kernel(const float* __restrict__ partial, const float* __restrict__ rw, int k,
+                    float* __restrict__ out_sum) {
+    kernels::pdl_wait();
+    const int r = blockIdx.x, tid = threadIdx.x;
+    constexpr int kMaxK = 16;
+    float wj[kMaxK];
+#pragma unroll
+    for (int j = 0; j < kMaxK; ++j) wj[j] = j < k ? rw[(size_t) r * k + j] : 0.f;
+    float* dst = out_sum + (size_t) r * kLat;
+#pragma unroll
+    for (int m = 0; m < 3; ++m) {
+        const int c = m * 256 + tid;
+        float v = 0.f;
+        for (int j = 0; j < k; ++j) {
+            const size_t e = (size_t) r * k + j;
+            const float p0 = partial[(e * 4 + 0) * kLat + c];
+            const float p1 = partial[(e * 4 + 1) * kLat + c];
+            const float p2 = partial[(e * 4 + 2) * kLat + c];
+            const float p3 = partial[(e * 4 + 3) * kLat + c];
+            v += wj[j] * ((p0 + p1) + (p2 + p3));
+        }
+        dst[c] = v;
+    }
+    kernels::pdl_launch_dependents();
 }
 
 template <int Nff>
@@ -519,6 +602,54 @@ void repack_mx4_down_impl(const unsigned long long* blobs, int count, size_t off
 }
 
 template <int Nff>
+__global__ void pack_mx4_up_kernel(const unsigned long long* blobs, size_t off, uint8_t* tmp) {
+    constexpr size_t kMxCodes = mx_codes<Nff>();
+    constexpr size_t kMxBytes = mx_bytes<Nff>();
+    const int b = blockIdx.x, tile = blockIdx.y, expert = blockIdx.z;
+    const uint8_t* src = reinterpret_cast<const uint8_t*>(blobs[expert]) + off;
+    uint8_t* dst = tmp + (size_t) expert * kMxBytes;
+    __shared__ uint8_t rows[128][20];
+    const int t = threadIdx.x;
+    for (int i = t; i < 128 * 17; i += blockDim.x) {
+        const int r = i / 17, c = i % 17;
+        rows[r][c] = src[((tile * 128 + r) * (kLat / 32) + b) * 17 + c];
+    }
+    __syncthreads();
+    if (t < 128) dst[kMxCodes + (size_t) tile * ((kLat / 32) * 128) + (size_t) b * 128 + t] = rows[t][0];
+#pragma unroll
+    for (int i = t; i < 64 * 16; i += 256) {
+        const int p = i & 63, c = i >> 6;
+        const int r = p + (p >> 4) * 16;
+        const unsigned a = rows[r][1 + c], h = rows[r + 16][1 + c];
+        uint8_t* q = dst + (size_t) tile * (kLat * 64) + (size_t) (32 * b + c) * 64 + p;
+        q[0] = (uint8_t) ((a & 15u) | (h << 4));
+        q[16 * 64] = (uint8_t) ((a >> 4) | (h & 240u));
+    }
+}
+
+template <int Nff>
+void repack_mx4_up_impl(const unsigned long long* blobs, int count, size_t off, void* stream) {
+    constexpr int batch = 16;
+    constexpr size_t kMxBytes = mx_bytes<Nff>();
+    auto s = static_cast<cudaStream_t>(stream);
+    uint8_t* tmp = nullptr;
+    cudaError_t status = cudaMalloc(&tmp, batch * kMxBytes);
+    if (status != cudaSuccess) throw std::runtime_error(cudaGetErrorString(status));
+    for (int i = 0; i < count && status == cudaSuccess; i += batch) {
+        const int n = count - i < batch ? count - i : batch;
+        pack_mx4_up_kernel<Nff><<<dim3(kLat / 32, Nff / 128, n), 256, 0, s>>>(blobs + i, off, tmp);
+        status = cudaGetLastError();
+        if (status != cudaSuccess) break;
+        store_mx4<Nff><<<dim3((unsigned) ((kMxBytes / 16 + 255) / 256), n), 256, 0, s>>>(blobs + i, off, tmp);
+        status = cudaGetLastError();
+    }
+    if (status == cudaSuccess) status = cudaStreamSynchronize(s);
+    const auto freed = cudaFree(tmp);
+    if (status == cudaSuccess) status = freed;
+    if (status != cudaSuccess) throw std::runtime_error(cudaGetErrorString(status));
+}
+
+template <int Nff>
 void zeroskip_relu2_down_impl(const unsigned long long* grp_wt_ptr, const int32_t* grp_start, const int32_t* n_groups,
                               const int32_t* ent_dst, int cap_groups, int cap_entries, float cap,
                               void* ex_scr, uint16_t* active_ids, int32_t* active_cnt, float* out, void* stream) {
@@ -529,8 +660,8 @@ void zeroskip_relu2_down_impl(const unsigned long long* grp_wt_ptr, const int32_
     const float* up = reinterpret_cast<const float*>(static_cast<const uint8_t*>(ex_scr) + fa);
     float* h_compact = reinterpret_cast<float*>(static_cast<uint8_t*>(ex_scr) + 2 * fa);
 
-    kernels::launch_pdl(relu2_compact_groups_kernel<Nff>, dim3((unsigned) cap_groups), dim3(512), 0, s,
-                        gate, up, grp_start, n_groups, cap, h_compact, active_ids, active_cnt);
+    kernels::launch_pdl(relu2_compact_groups_kernel<Nff, false>, dim3((unsigned) cap_groups), dim3(512), 0, s,
+                        gate, up, grp_start, n_groups, cap, h_compact, active_ids, active_cnt, 0);
     check("relu2_compact_groups");
 
     kernels::launch_pdl(zeroskip_wdown_mx4_kernel<Nff>, dim3((unsigned) cap_groups, 3), dim3(256), 0, s,
@@ -544,6 +675,12 @@ void repack_mx4_down(const unsigned long long* blobs, int count, size_t off, voi
     if (n_ff_exp == 4096) return repack_mx4_down_impl<4096>(blobs, count, off, stream);
     if (n_ff_exp == 2048) return repack_mx4_down_impl<2048>(blobs, count, off, stream);
     throw std::runtime_error("mistral5 repack_mx4_down: unsupported n_ff_exp " + std::to_string(n_ff_exp));
+}
+
+void repack_mx4_up(const unsigned long long* blobs, int count, size_t off, void* stream, int n_ff_exp) {
+    if (n_ff_exp == 4096) return repack_mx4_up_impl<4096>(blobs, count, off, stream);
+    if (n_ff_exp == 2048) return repack_mx4_up_impl<2048>(blobs, count, off, stream);
+    throw std::runtime_error("mistral5 repack_mx4_up: unsupported n_ff_exp " + std::to_string(n_ff_exp));
 }
 
 void zeroskip_relu2_down(const unsigned long long* grp_wt_ptr, const int32_t* grp_start, const int32_t* n_groups,
@@ -579,69 +716,295 @@ __global__ void a37_fast_up(const unsigned long long* blobs, const int* gs, cons
     __shared__ alignas(16) uint8_t sx[8 * 864];
     const auto* src = reinterpret_cast<const uint8_t*>(blobs[g]) + b * 32 * 408;
     for (int i = threadIdx.x; i < 816; i += 256) { unsigned sa = (unsigned)__cvta_generic_to_shared(sw + 16 * i); asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" ::"r"(sa), "l"(src + 16 * i)); }
-    for (int i = threadIdx.x; i < ne * 54; i += 256)
-        mxfp4_cp_async_ca_16(sx + 16 * i, reinterpret_cast<const uint8_t*>(xq + tok[first + i / 54] * 24) + 16 * (i % 54));
     mxfp4_cp_async_commit();
     mxfp4_cp_async_wait<0>();
     __syncthreads();
-    for (int l = 0; l < ne; l++) {
-        float v[4] = {};
+    for (int l0 = 0; l0 < ne; l0 += 8) {
+        if (l0 > 0) __syncthreads();
+        const int nc = (ne - l0) < 8 ? (ne - l0) : 8;
+        for (int i = threadIdx.x; i < nc * 54; i += 256)
+            mxfp4_cp_async_ca_16(sx + 16 * i, reinterpret_cast<const uint8_t*>(xq + tok[first + l0 + i / 54] * 24) + 16 * (i % 54));
+        mxfp4_cp_async_commit();
+        mxfp4_cp_async_wait<0>();
+        __syncthreads();
+        for (int lc = 0; lc < nc; lc++) {
+            float v[4] = {};
 #pragma unroll
-        for (int p = 0; p < 2; p++) {
-            const int k = p * 16 + lane / 2, iq = (lane & 1) * 2;
-            if (k < 24) {
-                const auto x = st_load_q8_half(reinterpret_cast<const block_q8_1*>(sx) + l * 24 + k, iq);
+            for (int p = 0; p < 2; p++) {
+                const int k = p * 16 + lane / 2, iq = (lane & 1) * 2;
+                if (k < 24) {
+                    const auto x = st_load_q8_half(reinterpret_cast<const block_q8_1*>(sx) + lc * 24 + k, iq);
 #pragma unroll
-                for (int j = 0; j < 4; j++)
-                    v[j] += mxfp4_apply_q8_half(mxfp4_load_smem(sw + (warp * 4 + j) * 408, k, iq), x);
+                    for (int j = 0; j < 4; j++)
+                        v[j] += mxfp4_apply_q8_half(mxfp4_load_smem(sw + (warp * 4 + j) * 408, k, iq), x);
+                }
+            }
+#pragma unroll
+            for (int j = 0; j < 4; j++) v[j] += __shfl_xor_sync(~0u, v[j], 16);
+            float a = (lane & 16) ? v[1] : v[0], c = (lane & 16) ? v[3] : v[2];
+            a += __shfl_xor_sync(~0u, a, 8);
+            c += __shfl_xor_sync(~0u, c, 8);
+            a = (lane & 8) ? c : a;
+#pragma unroll
+            for (int o = 4; o; o >>= 1) a += __shfl_xor_sync(~0u, a, o);
+            if (lane % 8 == 0) {
+                const int t = warp * 4 + ((lane & 16) >> 4) + ((lane & 8) >> 2);
+                s[(b >= kHalfBlocks ? (size_t) np * Nff : 0) + (size_t) (first + l0 + lc) * kHalfNff + (b % kHalfBlocks) * 32 + t] = a;
             }
         }
+    }
+}
+
+__device__ __forceinline__ int e2m1_x2_pack4_u32(uint32_t w4_nibs) {
+    // w4_nibs has 4 nibbles in low 4 bits of each byte (0x0n0n0n0n).
+    // Branchless 6-insn SIMD LUT: {0,1,2,3,4,6,8,12} and negated {0,-1,-2,-3,-4,-6,-8,-12}.
+    const uint32_t sel = (w4_nibs & 7u) | (((w4_nibs >> 8) & 7u) << 4) |
+                         (((w4_nibs >> 16) & 7u) << 8) | (((w4_nibs >> 24) & 7u) << 12);
+    const uint32_t mag = __byte_perm(0x03020100u, 0x0C080604u, sel);
+    const uint32_t neg = __byte_perm(0xFDFEFF00u, 0xF4F8FAFCu, sel);
+    const uint32_t s = w4_nibs & 0x08080808u;
+    const uint32_t mask = ((s << 4) - (s >> 3)) | (s << 4);
+    return (int) ((neg & mask) | (mag & ~mask));
+}
+
+// Contiguous tile128 W_up decode kernel: each tile is 128 output rows x 768 K = 49,152 contiguous bytes
+// ([tile 0..31][K 0..767][64 B]) + 3,072 contiguous scale bytes ([tile 0..31][bk 0..23][128 B]).
+// Single-CTA (SPLIT_K2=false) processes both K halves sequentially for rows > 8 (zeroskip_up_nm);
+// Split-K2 (SPLIT_K2=true) launches dim3(32, 2, np) = 64 CTAs/expert, each doing ONE linear 24,576 B
+// cp.async.cg.16 burst, ONE __syncthreads(), warp-shuffle reduction (0 red[] SMEM), and 3 CTAs/SM!
+template <int Nff, bool SPLIT_K2>
+__global__ void __launch_bounds__(256, 3)
+a37_fast_up_nm_tiled(const unsigned long long* blobs, const int* gs, const int* ng, const int* tok,
+                     const block_q8_1* xq, int np, float* s) {
+    constexpr int kTiles = Nff / 128;
+    constexpr int kHalfTiles = kTiles / 2;
+    constexpr int kHalfNff = Nff / 2;
+    constexpr size_t kMxCodes = (size_t) Nff * 768 / 2;
+    pdl_wait();
+    const int g = SPLIT_K2 ? (int) blockIdx.z : (int) blockIdx.y;
+    if (g >= *ng) return;
+    const int tile = (int) blockIdx.x;                  // 0..(kTiles-1) (128 output rows)
+    const int ks0 = SPLIT_K2 ? (int) blockIdx.y : 0;    // 0 or 1 (384 K each = 12 K32 blocks)
+    const int ks1 = SPLIT_K2 ? (ks0 + 1) : 2;
+    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    const int p = warp * 8 + (lane & 7);                // 64 pairs across 8 warps
+    const int kq = lane >> 3;                           // 4 K-quarters (3 K32 blocks each) inside each warp
+    const int r_lo = (p & 15) + ((p >> 4) << 5);
+    const int r_hi = r_lo + 16;
+    const int first = gs[g], ne = gs[g + 1] - first;
+    if (ne <= 0) return;
+
+    __shared__ alignas(16) uint8_t sw[384][64];         // 24,576 B (100% linear contiguous!)
+    __shared__ alignas(16) uint8_t ss[12][128];         //  1,536 B (100% linear contiguous!)
+    __shared__ alignas(16) uint8_t sx[8 * 432];         //  3,456 B (up to 8 tokens x 12 K32 blocks; total 29,568 B -> 3 CTAs/SM!)
+
+    const uint8_t* w_src = reinterpret_cast<const uint8_t*>(blobs[g]);
+    const size_t half_off = (tile >= kHalfTiles ? (size_t) np * Nff : 0) + (SPLIT_K2 && ks0 ? (size_t) np * kHalfNff : 0);
+    const int row_off = (tile & (kHalfTiles - 1)) * 128;
+    auto e8m0_half = [](uint8_t e) -> float {
+        return e >= 2 ? __uint_as_float(((uint32_t) (e - 1)) << 23) : ldexpf(0.5f, (int) e - 127);
+    };
+
+    for (int l0 = 0; l0 < ne; l0 += 8) {
+        const int nc = (ne - l0) < 8 ? (ne - l0) : 8;
+        for (int ks = ks0; ks < ks1; ++ks) {
+            if (l0 > 0 || ks > ks0) __syncthreads();
+            const uint8_t* w_tile = w_src + (size_t) tile * 49152 + (size_t) ks * 24576;
+            const uint8_t* s_tile = w_src + kMxCodes + (size_t) tile * 3072 + (size_t) ks * 1536;
 #pragma unroll
-        for (int j = 0; j < 4; j++) v[j] += __shfl_xor_sync(~0u, v[j], 16);
-        float a = (lane & 16) ? v[1] : v[0], c = (lane & 16) ? v[3] : v[2];
-        a += __shfl_xor_sync(~0u, a, 8);
-        c += __shfl_xor_sync(~0u, c, 8);
-        a = (lane & 8) ? c : a;
+            for (int it = 0; it < 6; ++it) {
+                const int i = tid + it * 256;
+                const unsigned sa = (unsigned) __cvta_generic_to_shared(&sw[0][0] + 16 * i);
+                asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" ::"r"(sa), "l"(w_tile + 16 * i));
+            }
+            if (tid < 96) {
+                const unsigned sa = (unsigned) __cvta_generic_to_shared(&ss[0][0] + 16 * tid);
+                asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" ::"r"(sa), "l"(s_tile + 16 * tid));
+            }
+            for (int i = tid; i < nc * 27; i += 256)
+                mxfp4_cp_async_ca_16(
+                    sx + 16 * i,
+                    reinterpret_cast<const uint8_t*>(xq + tok[first + l0 + i / 27] * 24 + ks * 12) + 16 * (i % 27));
+            mxfp4_cp_async_commit();
+            mxfp4_cp_async_wait<0>();
+            __syncthreads();
+
+            for (int lc = 0; lc < nc; ++lc) {
+                float alo = 0.f, ahi = 0.f;
+                const block_q8_1* x_tok = reinterpret_cast<const block_q8_1*>(sx) + lc * 12;
 #pragma unroll
-        for (int o = 4; o; o >>= 1) a += __shfl_xor_sync(~0u, a, o);
-        if (lane % 8 == 0) {
-            const int t = warp * 4 + ((lane & 16) >> 4) + ((lane & 8) >> 2);
-            s[(b >= kHalfBlocks ? (size_t) np * Nff : 0) + (size_t) (first + l) * kHalfNff + (b % kHalfBlocks) * 32 + t] = a;
+                for (int db = 0; db < 3; ++db) {
+                    const int bi = kq * 3 + db;
+                    const float sl = e8m0_half(ss[bi][r_lo]);
+                    const float sh = e8m0_half(ss[bi][r_hi]);
+                    const block_q8_1* q8 = x_tok + bi;
+                    const float xd = __low2float(q8->ds);
+                    const int* x4 = reinterpret_cast<const int*>(q8->qs);
+                    int ilo = 0, ihi = 0;
+#pragma unroll
+                    for (int q = 0; q < 2; ++q) {
+                        const int k0 = bi * 32 + q * 16;
+                        const uint32_t b03 = (uint32_t) sw[k0 + 0][p] | ((uint32_t) sw[k0 + 1][p] << 8) |
+                                             ((uint32_t) sw[k0 + 2][p] << 16) | ((uint32_t) sw[k0 + 3][p] << 24);
+                        const uint32_t b47 = (uint32_t) sw[k0 + 4][p] | ((uint32_t) sw[k0 + 5][p] << 8) |
+                                             ((uint32_t) sw[k0 + 6][p] << 16) | ((uint32_t) sw[k0 + 7][p] << 24);
+                        const uint32_t b8b = (uint32_t) sw[k0 + 8][p] | ((uint32_t) sw[k0 + 9][p] << 8) |
+                                             ((uint32_t) sw[k0 + 10][p] << 16) | ((uint32_t) sw[k0 + 11][p] << 24);
+                        const uint32_t bcf = (uint32_t) sw[k0 + 12][p] | ((uint32_t) sw[k0 + 13][p] << 8) |
+                                             ((uint32_t) sw[k0 + 14][p] << 16) | ((uint32_t) sw[k0 + 15][p] << 24);
+                        const int xv0 = x4[q * 4 + 0], xv1 = x4[q * 4 + 1], xv2 = x4[q * 4 + 2], xv3 = x4[q * 4 + 3];
+                        ilo = __dp4a(e2m1_x2_pack4_u32(b03 & 0x0F0F0F0Fu), xv0, ilo);
+                        ilo = __dp4a(e2m1_x2_pack4_u32(b47 & 0x0F0F0F0Fu), xv1, ilo);
+                        ilo = __dp4a(e2m1_x2_pack4_u32(b8b & 0x0F0F0F0Fu), xv2, ilo);
+                        ilo = __dp4a(e2m1_x2_pack4_u32(bcf & 0x0F0F0F0Fu), xv3, ilo);
+                        ihi = __dp4a(e2m1_x2_pack4_u32((b03 >> 4) & 0x0F0F0F0Fu), xv0, ihi);
+                        ihi = __dp4a(e2m1_x2_pack4_u32((b47 >> 4) & 0x0F0F0F0Fu), xv1, ihi);
+                        ihi = __dp4a(e2m1_x2_pack4_u32((b8b >> 4) & 0x0F0F0F0Fu), xv2, ihi);
+                        ihi = __dp4a(e2m1_x2_pack4_u32((bcf >> 4) & 0x0F0F0F0Fu), xv3, ihi);
+                    }
+                    alo += (float) ilo * (xd * sl);
+                    ahi += (float) ihi * (xd * sh);
+                }
+                alo += __shfl_xor_sync(0xFFFFFFFFu, alo, 16);
+                alo += __shfl_xor_sync(0xFFFFFFFFu, alo, 8);
+                ahi += __shfl_xor_sync(0xFFFFFFFFu, ahi, 16);
+                ahi += __shfl_xor_sync(0xFFFFFFFFu, ahi, 8);
+                if (kq == 0) {
+                    float* dst = s + half_off + (size_t) (first + l0 + lc) * kHalfNff + row_off;
+                    if (!SPLIT_K2 && ks > 0) {
+                        dst[r_lo] += alo;
+                        dst[r_hi] += ahi;
+                    } else {
+                        dst[r_lo] = alo;
+                        dst[r_hi] = ahi;
+                    }
+                }
+            }
         }
     }
+    pdl_launch_dependents();
 }
 }  // namespace
 }  // namespace basalt::kernels
 
 namespace basalt::models::mistral5 {
 namespace {
+
+template <int Nff>
+void zeroskip_up_nm_impl(const unsigned long long* bp, const int32_t* gs, const int32_t* ng, const int32_t* et,
+                         int cap_groups, int cap_entries, const void* xq, void* scr, void* stream) {
+    cudaStream_t st = (cudaStream_t) stream;
+    kernels::launch_pdl(kernels::a37_fast_up_nm_tiled<Nff, false>, dim3((unsigned) (Nff / 128), (unsigned) cap_groups),
+                        dim3(256), 0, st, bp, gs, ng, et, static_cast<const block_q8_1*>(xq), cap_entries,
+                        static_cast<float*>(scr));
+    check("zeroskip_up_nm");
+}
+
+template <int Nff>
+void zeroskip_a37_moe_stage(const unsigned long long* bp, const unsigned long long* wp,
+                            const int32_t* gs, const int32_t* ng, const int32_t* ds, const int32_t* et, int np,
+                            const void* xq, float* s, uint16_t* ids, int32_t* cnt, cudaStream_t st, bool up_nm) {
+    static_assert(4 * kLat <= 2 * Nff);
+    if (up_nm) {
+        kernels::launch_pdl(kernels::a37_fast_up_nm_tiled<Nff, true>, dim3((unsigned) (Nff / 128), 2, (unsigned) np),
+                            dim3(256), 0, st, bp, gs, ng, et, static_cast<const block_q8_1*>(xq), np, s);
+        kernels::launch_pdl(relu2_compact_groups_kernel<Nff, true>, dim3((unsigned) np), dim3(512), 0, st,
+                            s, s + (size_t) np * Nff, gs, ng, 16.f, s + (size_t) 2 * np * Nff, ids, cnt, np);
+    } else {
+        kernels::launch_pdl(kernels::a37_fast_up<Nff>, dim3((unsigned) (Nff / 32), (unsigned) np), dim3(256), 0, st,
+                            bp, gs, ng, et, static_cast<const block_q8_1*>(xq), np, s);
+        kernels::launch_pdl(relu2_compact_groups_kernel<Nff, false>, dim3((unsigned) np), dim3(512), 0, st,
+                            s, s + (size_t) np * Nff, gs, ng, 16.f, s + (size_t) 2 * np * Nff, ids, cnt, 0);
+    }
+    kernels::launch_pdl(a37_split_k<Nff>, dim3((unsigned) np, 3, 4), dim3(256), 0, st,
+                        wp, gs, ng, ds, s + (size_t) 2 * np * Nff, ids, cnt, s);
+}
+
 template <int Nff>
 void zeroskip_a37_moe_impl(const unsigned long long* bp, const unsigned long long* wp,
                            const int32_t* gs, const int32_t* ng, const int32_t* ds, const int32_t* et, int np,
-                           const void* xq, void* scr, uint16_t* ids, int32_t* cnt, float* out, void* stream) {
-    static_assert(4 * kLat <= 2 * Nff);
+                           const void* xq, void* scr, uint16_t* ids, int32_t* cnt, float* out, void* stream,
+                           bool up_nm) {
     cudaStream_t st = (cudaStream_t) stream;
     float* s = static_cast<float*>(scr);
-    kernels::a37_fast_up<Nff><<<dim3((unsigned) (Nff / 32), (unsigned) np), 256, 0, st>>>(
-        bp, gs, ng, et, static_cast<const block_q8_1*>(xq), np, s);
-    kernels::launch_pdl(relu2_compact_groups_kernel<Nff>, dim3((unsigned) np), dim3(512), 0, st,
-                        s, s + (size_t) np * Nff, gs, ng, 16.f, s + (size_t) 2 * np * Nff, ids, cnt);
-    kernels::launch_pdl(a37_split_k<Nff>, dim3((unsigned) np, 3, 4), dim3(256), 0, st,
-                        wp, gs, ng, ds, s + (size_t) 2 * np * Nff, ids, cnt, s);
+    zeroskip_a37_moe_stage<Nff>(bp, wp, gs, ng, ds, et, np, xq, s, ids, cnt, st, up_nm);
     kernels::launch_pdl(a37_join_k, dim3((unsigned) np, 3), dim3(256), 0, st, s, out);
     check("zeroskip_a37_moe");
 }
+
+template <int Nff>
+void zeroskip_a37_moe_combine_q8_impl(const unsigned long long* bp, const unsigned long long* wp,
+                                      const int32_t* gs, const int32_t* ng, const int32_t* ds, const int32_t* et,
+                                      int rows, int k, const void* xq, void* scr, uint16_t* ids, int32_t* cnt,
+                                      const float* rw, const float* lat_norm, float eps, void* out_q8, void* stream,
+                                      bool up_nm) {
+    cudaStream_t st = (cudaStream_t) stream;
+    const int np = rows * k;
+    float* s = static_cast<float*>(scr);
+    zeroskip_a37_moe_stage<Nff>(bp, wp, gs, ng, ds, et, np, xq, s, ids, cnt, st, up_nm);
+    kernels::launch_pdl(a37_join_combine_q8_kernel, dim3((unsigned) rows), dim3(256), 0, st,
+                        s, rw, k, lat_norm, eps, static_cast<Q81*>(out_q8));
+    check("zeroskip_a37_moe_combine_q8");
+}
+
+template <int Nff>
+void zeroskip_a37_moe_sum_impl(const unsigned long long* bp, const unsigned long long* wp,
+                               const int32_t* gs, const int32_t* ng, const int32_t* ds, const int32_t* et,
+                               int rows, int k, const void* xq, void* scr, uint16_t* ids, int32_t* cnt,
+                               const float* rw, float* out_sum, void* stream, bool up_nm) {
+    cudaStream_t st = (cudaStream_t) stream;
+    const int np = rows * k;
+    float* s = static_cast<float*>(scr);
+    zeroskip_a37_moe_stage<Nff>(bp, wp, gs, ng, ds, et, np, xq, s, ids, cnt, st, up_nm);
+    kernels::launch_pdl(a37_join_sum_kernel, dim3((unsigned) rows), dim3(256), 0, st, s, rw, k, out_sum);
+    check("zeroskip_a37_moe_sum");
+}
+
 }  // namespace
+
+void zeroskip_up_nm(const unsigned long long* bp, const int32_t* gs, const int32_t* ng, const int32_t* et,
+                    int cap_groups, int cap_entries, const void* xq, void* scr, void* stream, int n_ff_exp) {
+    if (n_ff_exp == 4096) return zeroskip_up_nm_impl<4096>(bp, gs, ng, et, cap_groups, cap_entries, xq, scr, stream);
+    if (n_ff_exp == 2048) return zeroskip_up_nm_impl<2048>(bp, gs, ng, et, cap_groups, cap_entries, xq, scr, stream);
+    throw std::runtime_error("mistral5 zeroskip_up_nm: unsupported n_ff_exp " + std::to_string(n_ff_exp));
+}
 
 void zeroskip_a37_moe(const unsigned long long* bp, const unsigned long long* wp,
                       const int32_t* gs, const int32_t* ng, const int32_t* ds, const int32_t* et, int np,
                       const void* xq, void* scr, uint16_t* ids, int32_t* cnt, float* out, void* stream,
-                      int n_ff_exp) {
+                      bool up_nm, int n_ff_exp) {
     if (n_ff_exp == 4096)
-        return zeroskip_a37_moe_impl<4096>(bp, wp, gs, ng, ds, et, np, xq, scr, ids, cnt, out, stream);
+        return zeroskip_a37_moe_impl<4096>(bp, wp, gs, ng, ds, et, np, xq, scr, ids, cnt, out, stream, up_nm);
     if (n_ff_exp == 2048)
-        return zeroskip_a37_moe_impl<2048>(bp, wp, gs, ng, ds, et, np, xq, scr, ids, cnt, out, stream);
+        return zeroskip_a37_moe_impl<2048>(bp, wp, gs, ng, ds, et, np, xq, scr, ids, cnt, out, stream, up_nm);
     throw std::runtime_error("mistral5 zeroskip_a37_moe: unsupported n_ff_exp " + std::to_string(n_ff_exp));
+}
+
+void zeroskip_a37_moe_combine_q8(const unsigned long long* bp, const unsigned long long* wp,
+                                 const int32_t* gs, const int32_t* ng, const int32_t* ds, const int32_t* et,
+                                 int rows, int k, const void* xq, void* scr, uint16_t* ids, int32_t* cnt,
+                                 const float* rw, const float* lat_norm, float eps, void* out_q8, void* stream,
+                                 bool up_nm, int n_ff_exp) {
+    if (n_ff_exp == 4096)
+        return zeroskip_a37_moe_combine_q8_impl<4096>(bp, wp, gs, ng, ds, et, rows, k, xq, scr, ids, cnt, rw, lat_norm,
+                                                      eps, out_q8, stream, up_nm);
+    if (n_ff_exp == 2048)
+        return zeroskip_a37_moe_combine_q8_impl<2048>(bp, wp, gs, ng, ds, et, rows, k, xq, scr, ids, cnt, rw, lat_norm,
+                                                      eps, out_q8, stream, up_nm);
+    throw std::runtime_error("mistral5 zeroskip_a37_moe_combine_q8: unsupported n_ff_exp " + std::to_string(n_ff_exp));
+}
+
+void zeroskip_a37_moe_sum(const unsigned long long* bp, const unsigned long long* wp,
+                          const int32_t* gs, const int32_t* ng, const int32_t* ds, const int32_t* et,
+                          int rows, int k, const void* xq, void* scr, uint16_t* ids, int32_t* cnt,
+                          const float* rw, float* out_sum, void* stream, bool up_nm, int n_ff_exp) {
+    if (n_ff_exp == 4096)
+        return zeroskip_a37_moe_sum_impl<4096>(bp, wp, gs, ng, ds, et, rows, k, xq, scr, ids, cnt, rw, out_sum, stream,
+                                               up_nm);
+    if (n_ff_exp == 2048)
+        return zeroskip_a37_moe_sum_impl<2048>(bp, wp, gs, ng, ds, et, rows, k, xq, scr, ids, cnt, rw, out_sum, stream,
+                                               up_nm);
+    throw std::runtime_error("mistral5 zeroskip_a37_moe_sum: unsupported n_ff_exp " + std::to_string(n_ff_exp));
 }
 
 }  // namespace basalt::models::mistral5

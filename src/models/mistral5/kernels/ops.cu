@@ -161,6 +161,40 @@ __global__ void bf16_lo_vec4_kernel(const float4* __restrict__ x, uint2* __restr
 
 constexpr int kMaxSlots = 16;   // latent_combine's slots a row at most
 
+__global__ void __launch_bounds__(kThreads) latent_combine_bf16_from_bf16_kernel(
+    const uint16_t* __restrict__ e, const float* __restrict__ w, int k, int width, const float* __restrict__ norm,
+    float eps, uint16_t* __restrict__ out_bf16) {
+    bk::pdl_wait();
+    const int r = blockIdx.x;
+    uint16_t* o = out_bf16 + (size_t) r * width;
+    float wj[kMaxSlots];
+#pragma unroll
+    for (int j = 0; j < kMaxSlots; ++j) wj[j] = j < k ? w[(size_t) r * k + j] : 0.f;
+    float vals[4] = {};
+    float ss = 0.f;
+#pragma unroll
+    for (int t = 0; t < 4; ++t) {
+        const int i = t * kThreads + threadIdx.x;
+        if (i < width) {
+            uint16_t ev[kMaxSlots];
+#pragma unroll
+            for (int j = 0; j < kMaxSlots; ++j) ev[j] = j < k ? e[((size_t) r * k + j) * width + i] : (uint16_t) 0;
+            float v = 0.f;
+#pragma unroll
+            for (int j = 0; j < kMaxSlots; ++j)
+                if (j < k) v += wj[j] * __bfloat162float(__ushort_as_bfloat16(ev[j]));
+            vals[t] = v;
+            ss += v * v;
+        }
+    }
+    const float inv = 1.0f / sqrtf(block_sum(ss) / (float) width + eps);
+#pragma unroll
+    for (int t = 0; t < 4; ++t) {
+        const int i = t * kThreads + threadIdx.x;
+        if (i < width) o[i] = __bfloat16_as_ushort(__float2bfloat16_rn(vals[t] * inv * norm[i]));
+    }
+}
+
 __global__ void __launch_bounds__(kThreads) latent_combine_bf16_kernel(const float* __restrict__ e, const float* __restrict__ w,
                                                                         int k, int width, const float* __restrict__ norm,
                                                                         float eps, uint16_t* __restrict__ out_bf16) {
@@ -172,22 +206,27 @@ __global__ void __launch_bounds__(kThreads) latent_combine_bf16_kernel(const flo
     for (int j = 0; j < kMaxSlots; ++j) wj[j] = j < k ? w[(size_t) r * k + j] : 0.f;
     float vals[4] = {};
     float ss = 0.f;
-    int t = 0;
-    for (int i = threadIdx.x; i < width; i += kThreads, ++t) {
-        float ev[kMaxSlots];
 #pragma unroll
-        for (int j = 0; j < kMaxSlots; ++j) ev[j] = j < k ? e[((size_t) r * k + j) * width + i] : 0.f;
-        float v = 0.f;
+    for (int t = 0; t < 4; ++t) {
+        const int i = t * kThreads + threadIdx.x;
+        if (i < width) {
+            float ev[kMaxSlots];
 #pragma unroll
-        for (int j = 0; j < kMaxSlots; ++j)
-            if (j < k) v += wj[j] * ev[j];
-        vals[t] = v;
-        ss += v * v;
+            for (int j = 0; j < kMaxSlots; ++j) ev[j] = j < k ? e[((size_t) r * k + j) * width + i] : 0.f;
+            float v = 0.f;
+#pragma unroll
+            for (int j = 0; j < kMaxSlots; ++j)
+                if (j < k) v += wj[j] * ev[j];
+            vals[t] = v;
+            ss += v * v;
+        }
     }
     const float inv = 1.0f / sqrtf(block_sum(ss) / (float) width + eps);
-    t = 0;
-    for (int i = threadIdx.x; i < width; i += kThreads, ++t)
-        o[i] = __bfloat16_as_ushort(__float2bfloat16_rn(vals[t] * inv * norm[i]));
+#pragma unroll
+    for (int t = 0; t < 4; ++t) {
+        const int i = t * kThreads + threadIdx.x;
+        if (i < width) o[i] = __bfloat16_as_ushort(__float2bfloat16_rn(vals[t] * inv * norm[i]));
+    }
 }
 
 __global__ void __launch_bounds__(kThreads) latent_sum_kernel(const float* __restrict__ e, const float* __restrict__ w,
@@ -207,6 +246,50 @@ __global__ void __launch_bounds__(kThreads) latent_sum_kernel(const float* __res
         for (int j = 0; j < kMaxSlots; ++j)
             if (j < k) v += wj[j] * ev[j];
         o[i] = v;
+    }
+}
+
+__global__ void __launch_bounds__(kThreads) latent_sum_from_bf16_kernel(const uint16_t* __restrict__ e,
+                                                                        const float* __restrict__ w, int k, int width,
+                                                                        float* __restrict__ out) {
+    bk::pdl_wait();
+    const int r = blockIdx.x;
+    float* o = out + (size_t) r * width;
+    float wj[kMaxSlots];
+#pragma unroll
+    for (int j = 0; j < kMaxSlots; ++j) wj[j] = j < k ? w[(size_t) r * k + j] : 0.f;
+    for (int i = threadIdx.x; i < width; i += kThreads) {
+        float ev[kMaxSlots];
+#pragma unroll
+        for (int j = 0; j < kMaxSlots; ++j)
+            ev[j] = j < k ? __uint_as_float((uint32_t) e[((size_t) r * k + j) * width + i] << 16) : 0.f;
+        float v = 0.f;
+#pragma unroll
+        for (int j = 0; j < kMaxSlots; ++j)
+            if (j < k) v += wj[j] * ev[j];
+        o[i] = v;
+    }
+}
+
+__global__ void __launch_bounds__(kThreads) latent_sum_bf16_from_bf16_kernel(const uint16_t* __restrict__ e,
+                                                                             const float* __restrict__ w, int k,
+                                                                             int width, uint16_t* __restrict__ out_bf16) {
+    bk::pdl_wait();
+    const int r = blockIdx.x;
+    uint16_t* o = out_bf16 + (size_t) r * width;
+    float wj[kMaxSlots];
+#pragma unroll
+    for (int j = 0; j < kMaxSlots; ++j) wj[j] = j < k ? w[(size_t) r * k + j] : 0.f;
+    for (int i = threadIdx.x; i < width; i += kThreads) {
+        float ev[kMaxSlots];
+#pragma unroll
+        for (int j = 0; j < kMaxSlots; ++j)
+            ev[j] = j < k ? __uint_as_float((uint32_t) e[((size_t) r * k + j) * width + i] << 16) : 0.f;
+        float v = 0.f;
+#pragma unroll
+        for (int j = 0; j < kMaxSlots; ++j)
+            if (j < k) v += wj[j] * ev[j];
+        o[i] = __bfloat16_as_ushort(__float2bfloat16_rn(v));
     }
 }
 
@@ -277,6 +360,41 @@ __global__ void __launch_bounds__(kThreads) latent_combine_kernel(const float* _
     for (int i = threadIdx.x; i < width; i += kThreads) o[i] = o[i] * inv * norm[i];
 }
 
+__global__ void __launch_bounds__(kThreads) latent_combine_q8_kernel(const float* __restrict__ e, const float* __restrict__ w,
+                                                                      int k, int width, const float* __restrict__ norm,
+                                                                      float eps, Q81* __restrict__ out_q8) {
+    bk::pdl_wait();
+    const int r = blockIdx.x;
+    float wj[kMaxSlots];
+#pragma unroll
+    for (int j = 0; j < kMaxSlots; ++j) wj[j] = j < k ? w[(size_t) r * k + j] : 0.f;
+    float vals[4] = {};
+    float ss = 0.f;
+#pragma unroll
+    for (int t = 0; t < 4; ++t) {
+        const int i = t * kThreads + threadIdx.x;
+        if (i < width) {
+            float ev[kMaxSlots];
+#pragma unroll
+            for (int j = 0; j < kMaxSlots; ++j) ev[j] = j < k ? e[((size_t) r * k + j) * width + i] : 0.f;
+            float v = 0.f;
+#pragma unroll
+            for (int j = 0; j < kMaxSlots; ++j)
+                if (j < k) v += wj[j] * ev[j];
+            vals[t] = v;
+            ss += v * v;
+        }
+    }
+    const float inv = 1.0f / sqrtf(block_sum(ss) / (float) width + eps);
+    Q81* oq = out_q8 + (size_t) r * (width / 32);
+#pragma unroll
+    for (int t = 0; t < 4; ++t) {
+        const int i = t * kThreads + threadIdx.x;
+        if (i < width) q8_1_put(vals[t] * inv * norm[i], oq, i);
+    }
+    bk::pdl_launch_dependents();
+}
+
 __global__ void __launch_bounds__(kThreads) mtp_concat_kernel(const float* __restrict__ e, const float* __restrict__ h,
                                                                const float* __restrict__ we, const float* __restrict__ wh,
                                                                float eps, int width, float* __restrict__ out) {
@@ -327,13 +445,31 @@ __global__ void gdp_conv_commit_kernel(const ProjT* __restrict__ in, int64_t ld,
     if (c >= cols) return;
     const ProjT* src = in + (size_t) blockIdx.y * in_stride;
     float* st = state + (size_t) blockIdx.y * state_stride;
-    float keep[8];
+    float keep[4];
     const int n = taps - 1;
     for (int i = 0; i < n; ++i) {   // the inputs at rows - n + i (before the call: the state's)
         const int t = rows - n + i;
         keep[i] = t >= 0 ? load_proj_elem(src + (size_t) t * ld + c) : st[(size_t) (n + t) * cols + c];
     }
     for (int i = 0; i < n; ++i) st[(size_t) i * cols + c] = keep[i];
+}
+
+__global__ void gdp_conv_rotate_kernel(float* __restrict__ state, int64_t state_stride, int cols, int head) {
+    const int c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= cols) return;
+    float* st = state + (size_t) blockIdx.y * state_stride;
+    const float s0 = st[(size_t) 0 * cols + c];
+    const float s1 = st[(size_t) 1 * cols + c];
+    const float s2 = st[(size_t) 2 * cols + c];
+    if (head == 1) {
+        st[(size_t) 0 * cols + c] = s1;
+        st[(size_t) 1 * cols + c] = s2;
+        st[(size_t) 2 * cols + c] = s0;
+    } else if (head == 2) {
+        st[(size_t) 0 * cols + c] = s2;
+        st[(size_t) 1 * cols + c] = s0;
+        st[(size_t) 2 * cols + c] = s1;
+    }
 }
 
 // A row's DeltaProduct inputs made ready for the scan, in place: each head's q and each step's k L2-normed (a warp a
@@ -1537,8 +1673,8 @@ __global__ void __launch_bounds__(256, 1) gdp_wy_scan_kernel(
 // Single-launch fused decode/verify GDP megakernel (N==3, conv==4, K==128, V==64): 1 CTA per (head, seg), 512 threads.
 __device__ __forceinline__ void gdp_decode_mega_stage(
     int h, int row0, int rows, int heads, const float* __restrict__ proj, int64_t ld, const float* __restrict__ conv_w,
-    const float* __restrict__ conv_state, const float* __restrict__ ab_in, float* __restrict__ rec_ab, int64_t ld_ab,
-    const float* __restrict__ a_log, const float* __restrict__ dt_bias, const float* __restrict__ state,
+    float* __restrict__ conv_state, int conv_head, const float* __restrict__ ab_in, float* __restrict__ rec_ab,
+    int64_t ld_ab, const float* __restrict__ a_log, const float* __restrict__ dt_bias, const float* __restrict__ state,
     float* __restrict__ state_out, float* __restrict__ rec_conv, float* __restrict__ rec_in,
     const float* __restrict__ norm_w, float eps, float* __restrict__ y_out, Q81* __restrict__ yq) {
     __shared__ float s_qk[4][kGdpK];
@@ -1574,25 +1710,38 @@ __device__ __forceinline__ void gdp_decode_mega_stage(
 
     bk::pdl_wait();
     const float qscale = 1.0f / sqrtf((float) kGdpK);
+    const bool inplace_conv = (rows == 1 && rec_in == nullptr);
+    const int h0 = conv_head;
+    const int h1 = (h0 == 2) ? 0 : (h0 + 1);
+    const int h2 = (h1 == 2) ? 0 : (h1 + 1);
     for (int r = 0; r < rows; ++r) {
         // 1. Conv1d + SiLU for q, k[0..2] (512 threads) and v[0..2] (192 threads), plus decay/betas (4 threads).
         auto conv_at = [&](int c, const float4& wt, float& x_cur) -> float {
-            float x0 = (r >= 3) ? proj[(size_t) (row0 + r - 3) * ld + c] : conv_state[(size_t) r * cols + c];
-            float x1 = (r >= 2) ? proj[(size_t) (row0 + r - 2) * ld + c] : conv_state[(size_t) (r + 1) * cols + c];
-            float x2 = (r >= 1) ? proj[(size_t) (row0 + r - 1) * ld + c] : conv_state[(size_t) (r + 2) * cols + c];
+            float x0, x1, x2;
+            if (inplace_conv) {
+                x0 = conv_state[(size_t) h0 * cols + c];
+                x1 = conv_state[(size_t) h1 * cols + c];
+                x2 = conv_state[(size_t) h2 * cols + c];
+            } else {
+                x0 = (r >= 3) ? proj[(size_t) (row0 + r - 3) * ld + c] : conv_state[(size_t) r * cols + c];
+                x1 = (r >= 2) ? proj[(size_t) (row0 + r - 2) * ld + c] : conv_state[(size_t) (r + 1) * cols + c];
+                x2 = (r >= 1) ? proj[(size_t) (row0 + r - 1) * ld + c] : conv_state[(size_t) (r + 2) * cols + c];
+            }
             x_cur = proj[(size_t) (row0 + r) * ld + c];
             const float acc = wt.x * x0 + wt.y * x1 + wt.z * x2 + wt.w * x_cur;
             return acc / (1.0f + expf(-acc));
         };
         float x_cur_qk = 0.f;
         const float y_qk = conv_at(gcol_qk, wqk, x_cur_qk);
-        if (rec_in) rec_in[(size_t) r * cols + gcol_qk] = x_cur_qk;
+        if (inplace_conv) conv_state[(size_t) h0 * cols + gcol_qk] = x_cur_qk;
+        else if (rec_in) rec_in[(size_t) r * cols + gcol_qk] = x_cur_qk;
         const float ws = warp_sum(y_qk * y_qk);
         if (lane == 0) s_wsum[warp] = ws;
         if (tid < 192) {
             float x_cur_v = 0.f;
             const float y_v = conv_at(gcol_v, wv, x_cur_v);
-            if (rec_in) rec_in[(size_t) r * cols + gcol_v] = x_cur_v;
+            if (inplace_conv) conv_state[(size_t) h0 * cols + gcol_v] = x_cur_v;
+            else if (rec_in) rec_in[(size_t) r * cols + gcol_v] = x_cur_v;
             if (rec_conv) rec_conv[(size_t) r * cols + gcol_v] = y_v;
             s_v[v_j][v_c] = y_v;
         }
@@ -1684,8 +1833,8 @@ __global__ void __launch_bounds__(512) gdp_decode_mega_kernel(
     const float* __restrict__ dt_bias, const float* __restrict__ state, float* __restrict__ state_out,
     float* __restrict__ rec_conv, float* __restrict__ rec_in, const float* __restrict__ norm_w, float eps, int rows,
     int heads, float* __restrict__ y_out, Q81* __restrict__ yq) {
-    gdp_decode_mega_stage(blockIdx.x, 0, rows, heads, proj, ld, conv_w, conv_state, ab_in, rec_ab, ld_ab, a_log, dt_bias,
-                          state, state_out, rec_conv, rec_in, norm_w, eps, y_out, yq);
+    gdp_decode_mega_stage(blockIdx.x, 0, rows, heads, proj, ld, conv_w, const_cast<float*>(conv_state), 0, ab_in, rec_ab,
+                          ld_ab, a_log, dt_bias, state, state_out, rec_conv, rec_in, norm_w, eps, y_out, yq);
 }
 
 __global__ void __launch_bounds__(512) gdp_decode_mega_segs_kernel(
@@ -1693,9 +1842,11 @@ __global__ void __launch_bounds__(512) gdp_decode_mega_segs_kernel(
     int64_t ld_ab, const float* __restrict__ a_log, const float* __restrict__ dt_bias, const float* __restrict__ norm_w,
     float eps, int heads, float* __restrict__ y_out, Q81* __restrict__ yq, const GdpSeg* __restrict__ segs, GdpOff off) {
     const GdpSeg sg = segs[blockIdx.y];
-    gdp_decode_mega_stage(blockIdx.x, sg.row0, sg.rows, heads, proj, ld, conv_w, sg.conv_state + off.conv_state, ab_in,
-                          sg.rec_ab + off.ab, ld_ab, a_log, dt_bias, sg.state + off.state, sg.state_win + off.state,
-                          sg.rec_conv + off.rec, sg.rec_in + off.rec, norm_w, eps, y_out, yq);
+    gdp_decode_mega_stage(blockIdx.x, sg.row0, sg.rows, heads, proj, ld, conv_w, sg.conv_state + off.conv_state,
+                          sg.conv_head, ab_in, sg.rec_ab ? sg.rec_ab + off.ab : nullptr, ld_ab, a_log, dt_bias,
+                          sg.state + off.state, sg.state_win + off.state,
+                          sg.rec_conv ? sg.rec_conv + off.rec : nullptr,
+                          sg.rec_in ? sg.rec_in + off.rec : nullptr, norm_w, eps, y_out, yq);
 }
 
 // A warp per (row, head): kGdpV values, 2 a lane.
@@ -1888,6 +2039,16 @@ void latent_combine(const float* e, const float* w, int rows, int k, int width, 
     check("latent_combine");
 }
 
+void latent_combine_q8(const float* e, const float* w, int rows, int k, int width, const float* norm, float eps,
+                       void* out_q8, void* stream) {
+    if (rows <= 0) return;
+    if (k > kMaxSlots || width > 4 * kThreads || (width % 32) != 0)
+        throw std::runtime_error("mistral5 latent_combine_q8: k or width out of range");
+    bk::launch_pdl(latent_combine_q8_kernel, dim3(rows), dim3(kThreads), 0, (cudaStream_t) stream, e, w, k, width, norm,
+        eps, static_cast<Q81*>(out_q8));
+    check("latent_combine_q8");
+}
+
 void latent_sum(const float* e, const float* w, int rows, int k, int width, float* out, void* stream) {
     if (rows <= 0) return;
     if (k > kMaxSlots) throw std::runtime_error("mistral5 latent_sum: more than 16 slots a row");
@@ -1895,11 +2056,27 @@ void latent_sum(const float* e, const float* w, int rows, int k, int width, floa
     check("latent_sum");
 }
 
+void latent_sum_from_bf16(const uint16_t* e, const float* w, int rows, int k, int width, float* out, void* stream) {
+    if (rows <= 0) return;
+    if (k > kMaxSlots) throw std::runtime_error("mistral5 latent_sum_from_bf16: more than 16 slots a row");
+    bk::launch_pdl(latent_sum_from_bf16_kernel, dim3(rows), dim3(kThreads), 0, (cudaStream_t) stream, e, w, k, width, out);
+    check("latent_sum_from_bf16");
+}
+
 void latent_sum_bf16(const float* e, const float* w, int rows, int k, int width, uint16_t* out_bf16, void* stream) {
     if (rows <= 0) return;
     if (k > kMaxSlots) throw std::runtime_error("mistral5 latent_sum_bf16: more than 16 slots a row");
     bk::launch_pdl(latent_sum_bf16_kernel, dim3(rows), dim3(kThreads), 0, (cudaStream_t) stream, e, w, k, width, out_bf16);
     check("latent_sum_bf16");
+}
+
+void latent_sum_bf16_from_bf16(const uint16_t* e, const float* w, int rows, int k, int width, uint16_t* out_bf16,
+                               void* stream) {
+    if (rows <= 0) return;
+    if (k > kMaxSlots) throw std::runtime_error("mistral5 latent_sum_bf16_from_bf16: more than 16 slots a row");
+    bk::launch_pdl(latent_sum_bf16_from_bf16_kernel, dim3(rows), dim3(kThreads), 0, (cudaStream_t) stream, e, w, k, width,
+                   out_bf16);
+    check("latent_sum_bf16_from_bf16");
 }
 
 void rms_norm_bf16_rows(const uint16_t* x_bf16, const float* norm, int rows, int width, float eps, uint16_t* out_bf16,
@@ -1919,6 +2096,16 @@ void latent_combine_bf16(const float* e, const float* w, int rows, int k, int wi
     bk::launch_pdl(latent_combine_bf16_kernel, dim3(rows), dim3(kThreads), 0, (cudaStream_t) stream, e, w, k, width,
                    norm, eps, out_bf16);
     check("latent_combine_bf16");
+}
+
+void latent_combine_bf16_from_bf16(const uint16_t* e, const float* w, int rows, int k, int width, const float* norm,
+                                   float eps, uint16_t* out_bf16, void* stream) {
+    if (rows <= 0) return;
+    if (k > kMaxSlots || width > 4 * kThreads)
+        throw std::runtime_error("mistral5 latent_combine_bf16_from_bf16: k or width out of range");
+    bk::launch_pdl(latent_combine_bf16_from_bf16_kernel, dim3(rows), dim3(kThreads), 0, (cudaStream_t) stream, e, w, k,
+                   width, norm, eps, out_bf16);
+    check("latent_combine_bf16_from_bf16");
 }
 
 void bf16_lo(const float* x, uint16_t* hi_lo, int64_t n, void* stream) {
@@ -1972,6 +2159,49 @@ void gdp_conv_commit_bf16(const uint16_t* in, int64_t ld, int64_t in_stride, flo
     gdp_conv_commit_kernel<uint16_t><<<dim3((unsigned) ((cols + 255) / 256), (unsigned) layers), 256, 0, (cudaStream_t) stream>>>(
         in, ld, in_stride, state, (int64_t) (s.conv - 1) * cols, rows, cols, s.conv);
     check("gdp_conv_commit_bf16");
+}
+
+void gdp_conv_rotate(float* state, int layers, int head, const GdpShape& s, void* stream) {
+    if (head == 0 || layers <= 0 || s.conv != 4) return;
+    const int cols = s.conv_cols();
+    gdp_conv_rotate_kernel<<<dim3((unsigned) ((cols + 255) / 256), (unsigned) layers), 256, 0, (cudaStream_t) stream>>>(
+        state, (int64_t) (s.conv - 1) * cols, cols, head);
+    check("gdp_conv_rotate");
+}
+
+__global__ void uma_copy_u4_kernel(uint8_t* __restrict__ dst, const uint8_t* __restrict__ src, size_t n16, size_t tail) {
+    const size_t stride = (size_t) gridDim.x * blockDim.x;
+    uint4* d4 = reinterpret_cast<uint4*>(dst);
+    const uint4* s4 = reinterpret_cast<const uint4*>(src);
+    for (size_t i = (size_t) blockIdx.x * blockDim.x + threadIdx.x; i < n16; i += stride)
+        d4[i] = s4[i];
+    if (blockIdx.x == 0 && threadIdx.x < tail) {
+        const size_t base = n16 << 4;
+        dst[base + threadIdx.x] = src[base + threadIdx.x];
+    }
+}
+
+__global__ void uma_copy_u1_kernel(uint8_t* __restrict__ dst, const uint8_t* __restrict__ src, size_t bytes) {
+    const size_t stride = (size_t) gridDim.x * blockDim.x;
+    for (size_t i = (size_t) blockIdx.x * blockDim.x + threadIdx.x; i < bytes; i += stride)
+        dst[i] = src[i];
+}
+
+void uma_copy_bytes(void* dst, const void* src, size_t bytes, void* stream) {
+    if (bytes == 0) return;
+    cudaStream_t st = (cudaStream_t) stream;
+    uint8_t* d = static_cast<uint8_t*>(dst);
+    const uint8_t* s = static_cast<const uint8_t*>(src);
+    if (((reinterpret_cast<uintptr_t>(d) | reinterpret_cast<uintptr_t>(s)) & 15u) == 0u) {
+        const size_t n16 = bytes >> 4;
+        const size_t tail = bytes & 15u;
+        const unsigned blocks = (unsigned) std::max<size_t>(1, std::min<size_t>((n16 + 255u) >> 8, 1024u));
+        uma_copy_u4_kernel<<<blocks, 256, 0, st>>>(d, s, n16, tail);
+    } else {
+        const unsigned blocks = (unsigned) std::max<size_t>(1, std::min<size_t>((bytes + 255u) >> 8, 1024u));
+        uma_copy_u1_kernel<<<blocks, 256, 0, st>>>(d, s, bytes);
+    }
+    check("uma_copy_bytes");
 }
 
 void gdp_conv_prep(const float* proj, int64_t ld, const float* w, const float* state, int rows, const GdpShape& s,

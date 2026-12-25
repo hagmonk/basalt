@@ -388,6 +388,263 @@ __device__ void attend_tiles_stage(const float* __restrict__ q, int64_t ld_q, co
     }
 }
 
+__device__ __forceinline__ void mma_e4m3_s(float (&c)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
+#if __CUDA_ARCH__ >= 890
+    asm volatile("mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+                 : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
+                 : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+#else
+    (void) c; (void) a; (void) b0; (void) b1;
+#endif
+}
+
+__device__ __forceinline__ uint32_t pack_e4m3x4(float a, float b, float c, float d) {
+    return (uint32_t) (uint8_t) __nv_cvt_float_to_fp8(a, __NV_SATFINITE, __NV_E4M3) |
+           ((uint32_t) (uint8_t) __nv_cvt_float_to_fp8(b, __NV_SATFINITE, __NV_E4M3) << 8) |
+           ((uint32_t) (uint8_t) __nv_cvt_float_to_fp8(c, __NV_SATFINITE, __NV_E4M3) << 16) |
+           ((uint32_t) (uint8_t) __nv_cvt_float_to_fp8(d, __NV_SATFINITE, __NV_E4M3) << 24);
+}
+
+template <bool USE_CG = false>
+__device__ __forceinline__ void sdsa_cp_async_16(void* smem_dst, const void* gmem_src, bool pred) {
+    const unsigned sa = (unsigned) __cvta_generic_to_shared(smem_dst);
+    const int src_bytes = pred ? 16 : 0;
+    if constexpr (USE_CG)
+        asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n" ::"r"(sa), "l"(gmem_src), "r"(src_bytes));
+    else
+        asm volatile("cp.async.ca.shared.global [%0], [%1], 16, %2;\n" ::"r"(sa), "l"(gmem_src), "r"(src_bytes));
+}
+__device__ __forceinline__ void sdsa_cp_async_commit() { asm volatile("cp.async.commit_group;\n" ::: "memory"); }
+template <int N>
+__device__ __forceinline__ void sdsa_cp_async_wait() {
+    asm volatile("cp.async.wait_group %0;\n" ::"n"(N) : "memory");
+}
+
+struct AttnSmemFp8 {
+    alignas(16) uint8_t k[kAttnKeys][272];        //  8,704 B (272 B stride -> 32-way bank-conflict-free mma_e4m3!)
+    alignas(16) uint8_t v[kAttnKeys][272];        //  8,704 B (cp.async directly from cache -> 0 register pressure!)
+    float s[2][kSdsaMaxHeads][kAttnKeys];         //  4,096 B (separate from p -> deletes 1 __syncthreads()/tile!)
+    alignas(16) uint8_t p[2][kSdsaMaxHeads][kAttnKeys]; // 1,024 B
+    alignas(16) float sc[kAttnKeys][4];           //    512 B
+    float ps_sc[2][kSdsaMaxHeads];
+    float m[kSdsaMaxHeads];
+    float l[kSdsaMaxHeads];
+    float alpha[kSdsaMaxHeads];
+};
+
+// Native SM89+/SM121 E4M3 tensor-core SDSA attention for FP8 KV cache (MXFP8 output).
+// Uses cp.async.16 directly into smem, native m16n8k32 E4M3 MMA for QK^T and P@V,
+// separate sm.s/sm.p (only 4 __syncthreads()/tile), and broadcast LDS.32 + __byte_perm for V transpose.
+template <bool USE_CG = false>
+__device__ void attend_tiles_fp8_e4m3_mxfp8_stage(const float* __restrict__ q, int64_t ld_q, const int32_t* __restrict__ pos,
+                                                  const int32_t* __restrict__ sel, int heads, int top_k, float scale,
+                                                  const uint8_t* __restrict__ cache, size_t rb, uint8_t* __restrict__ mx_codes,
+                                                  uint8_t* __restrict__ mx_scales, int row_off) {
+    __shared__ AttnSmemFp8 sm;
+    const int r = (int) blockIdx.x;
+    const int64_t n = (int64_t) pos[r] + 1;
+    const int32_t k1 = (int32_t) (n > top_k ? top_k : n);
+    const bool direct = n <= top_k;
+    const int tid = (int) threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    const int grp = warp >> 2, wq = warp & 3, g = lane >> 2, t = lane & 3;
+    const int kk0 = tid >> 4, kk1 = kk0 + 16, e_off = (tid & 15) * 16;
+
+    auto key_at = [&](int32_t base, int kk) -> int32_t {
+        return direct ? (base + kk) : sel[(size_t) r * top_k + base + kk];
+    };
+    auto issue_k_sc = [&](int32_t t_base, int nt, int32_t& ki0, int32_t& ki1) {
+        ki0 = kk0 < nt ? key_at(t_base, kk0) : -1;
+        ki1 = kk1 < nt ? key_at(t_base, kk1) : -1;
+        sdsa_cp_async_16<USE_CG>(&sm.k[kk0][e_off], cache + (size_t) (ki0 >= 0 ? ki0 : 0) * rb + e_off, ki0 >= 0);
+        sdsa_cp_async_16<USE_CG>(&sm.k[kk1][e_off], cache + (size_t) (ki1 >= 0 ? ki1 : 0) * rb + e_off, ki1 >= 0);
+        if (tid < kAttnKeys) {
+            const int32_t ks_key = tid < nt ? key_at(t_base, tid) : -1;
+            sdsa_cp_async_16<USE_CG>(&sm.sc[tid][0], cache + (size_t) (ks_key >= 0 ? ks_key : 0) * rb + 2 * kSdsaHeadDim,
+                                     ks_key >= 0);
+        }
+        sdsa_cp_async_commit();
+    };
+    auto issue_v = [&](int32_t ki0, int32_t ki1) {
+        sdsa_cp_async_16<USE_CG>(&sm.v[kk0][e_off], cache + (size_t) (ki0 >= 0 ? ki0 : 0) * rb + kSdsaHeadDim + e_off,
+                                 ki0 >= 0);
+        sdsa_cp_async_16<USE_CG>(&sm.v[kk1][e_off], cache + (size_t) (ki1 >= 0 ? ki1 : 0) * rb + kSdsaHeadDim + e_off,
+                                 ki1 >= 0);
+        sdsa_cp_async_commit();
+    };
+
+    int nt = min(kAttnKeys, k1);
+    int32_t k_idx0 = -1, k_idx1 = -1;
+    // Start tile 0 K+scales cp.async BEFORE Q quantization so Q load overlaps with tile 0 K fetch!
+    if (k1 > 0) issue_k_sc(0, nt, k_idx0, k_idx1);
+
+    uint32_t qa[4][4];
+    float qs0 = 0.f, qs1 = 0.f;
+    {
+        const float* qr = q + (size_t) r * ld_q;
+        float am0 = 0.f, am1 = 0.f;
+#pragma unroll
+        for (int ks = 0; ks < 4; ++ks) {
+            const int d0 = grp * 128 + ks * 32 + 4 * t;
+            const int d1 = d0 + 16;
+            if (g < heads) {
+                const float4 v0a = *reinterpret_cast<const float4*>(qr + (size_t) g * kSdsaHeadDim + d0);
+                const float4 v0b = *reinterpret_cast<const float4*>(qr + (size_t) g * kSdsaHeadDim + d1);
+                am0 = fmaxf(am0, fmaxf(fmaxf(fabsf(v0a.x), fabsf(v0a.y)), fmaxf(fabsf(v0a.z), fabsf(v0a.w))));
+                am0 = fmaxf(am0, fmaxf(fmaxf(fabsf(v0b.x), fabsf(v0b.y)), fmaxf(fabsf(v0b.z), fabsf(v0b.w))));
+            }
+            if (g + 8 < heads) {
+                const float4 v1a = *reinterpret_cast<const float4*>(qr + (size_t) (g + 8) * kSdsaHeadDim + d0);
+                const float4 v1b = *reinterpret_cast<const float4*>(qr + (size_t) (g + 8) * kSdsaHeadDim + d1);
+                am1 = fmaxf(am1, fmaxf(fmaxf(fabsf(v1a.x), fabsf(v1a.y)), fmaxf(fabsf(v1a.z), fabsf(v1a.w))));
+                am1 = fmaxf(am1, fmaxf(fmaxf(fabsf(v1b.x), fabsf(v1b.y)), fmaxf(fabsf(v1b.z), fabsf(v1b.w))));
+            }
+        }
+        am0 = fmaxf(am0, __shfl_xor_sync(0xffffffffu, am0, 1));
+        am0 = fmaxf(am0, __shfl_xor_sync(0xffffffffu, am0, 2));
+        am1 = fmaxf(am1, __shfl_xor_sync(0xffffffffu, am1, 1));
+        am1 = fmaxf(am1, __shfl_xor_sync(0xffffffffu, am1, 2));
+        qs0 = am0 * (scale / 448.f);
+        qs1 = am1 * (scale / 448.f);
+        const float iq0 = am0 > 0.f ? (448.f / am0) : 0.f;
+        const float iq1 = am1 > 0.f ? (448.f / am1) : 0.f;
+#pragma unroll
+        for (int ks = 0; ks < 4; ++ks) {
+            const int d0 = grp * 128 + ks * 32 + 4 * t;
+            const int d1 = d0 + 16;
+            const float4 v0a = g < heads ? *reinterpret_cast<const float4*>(qr + (size_t) g * kSdsaHeadDim + d0) : make_float4(0, 0, 0, 0);
+            const float4 v0b = g < heads ? *reinterpret_cast<const float4*>(qr + (size_t) g * kSdsaHeadDim + d1) : make_float4(0, 0, 0, 0);
+            const float4 v1a = (g + 8) < heads ? *reinterpret_cast<const float4*>(qr + (size_t) (g + 8) * kSdsaHeadDim + d0) : make_float4(0, 0, 0, 0);
+            const float4 v1b = (g + 8) < heads ? *reinterpret_cast<const float4*>(qr + (size_t) (g + 8) * kSdsaHeadDim + d1) : make_float4(0, 0, 0, 0);
+            qa[ks][0] = pack_e4m3x4(v0a.x * iq0, v0a.y * iq0, v0a.z * iq0, v0a.w * iq0);
+            qa[ks][1] = pack_e4m3x4(v1a.x * iq1, v1a.y * iq1, v1a.z * iq1, v1a.w * iq1);
+            qa[ks][2] = pack_e4m3x4(v0b.x * iq0, v0b.y * iq0, v0b.z * iq0, v0b.w * iq0);
+            qa[ks][3] = pack_e4m3x4(v1b.x * iq1, v1b.y * iq1, v1b.z * iq1, v1b.w * iq1);
+        }
+    }
+    if (tid < kSdsaMaxHeads) {
+        sm.m[tid] = -INFINITY;
+        sm.l[tid] = 0.f;
+    }
+
+    float o[4][4] = {};
+    for (int32_t t0 = 0; t0 < k1; t0 += kAttnKeys) {
+        // Launch V cp.async BEFORE waiting on K so V overlaps with QK^T + Softmax!
+        issue_v(k_idx0, k_idx1);
+        sdsa_cp_async_wait<1>();
+        __syncthreads();
+
+        {
+            float acc[4] = {};
+#pragma unroll
+            for (int ks = 0; ks < 4; ++ks) {
+                const uint32_t b0 = *reinterpret_cast<const uint32_t*>(&sm.k[wq * 8 + g][grp * 128 + ks * 32 + 4 * t]);
+                const uint32_t b1 = *reinterpret_cast<const uint32_t*>(&sm.k[wq * 8 + g][grp * 128 + ks * 32 + 16 + 4 * t]);
+                mma_e4m3_s(acc, qa[ks], b0, b1);
+            }
+            const int kk = wq * 8 + 2 * t;
+            sm.s[grp][g][kk] = acc[0] * (qs0 * sm.sc[kk][grp]);
+            sm.s[grp][g][kk + 1] = acc[1] * (qs0 * sm.sc[kk + 1][grp]);
+            sm.s[grp][g + 8][kk] = acc[2] * (qs1 * sm.sc[kk][grp]);
+            sm.s[grp][g + 8][kk + 1] = acc[3] * (qs1 * sm.sc[kk + 1][grp]);
+        }
+        __syncthreads();
+
+        {
+            const int h = tid >> 4, kp = (tid & 15) * 2;
+            const int cur_nt = t0 + kAttnKeys <= k1 ? kAttnKeys : k1 - t0;
+            float sv[2], mx = -INFINITY;
+#pragma unroll
+            for (int e = 0; e < 2; ++e) {
+                sv[e] = h < heads && kp + e < cur_nt ? (sm.s[0][h][kp + e] + sm.s[1][h][kp + e]) : -INFINITY;
+                mx = fmaxf(mx, sv[e]);
+            }
+#pragma unroll
+            for (int o2 = 8; o2; o2 >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, o2));
+            const float mo = sm.m[h], mn = fmaxf(mo, mx);
+            const float pv0 = sv[0] == -INFINITY ? 0.f : expf(sv[0] - mn);
+            const float pv1 = sv[1] == -INFINITY ? 0.f : expf(sv[1] - mn);
+            float ps = pv0 + pv1;
+            const float p0a = pv0 * sm.sc[kp + 0][2], p0b = pv1 * sm.sc[kp + 1][2];
+            const float p1a = pv0 * sm.sc[kp + 0][3], p1b = pv1 * sm.sc[kp + 1][3];
+            float am_p0 = fmaxf(p0a, p0b), am_p1 = fmaxf(p1a, p1b);
+#pragma unroll
+            for (int o2 = 8; o2; o2 >>= 1) {
+                ps += __shfl_xor_sync(0xffffffffu, ps, o2);
+                am_p0 = fmaxf(am_p0, __shfl_xor_sync(0xffffffffu, am_p0, o2));
+                am_p1 = fmaxf(am_p1, __shfl_xor_sync(0xffffffffu, am_p1, o2));
+            }
+            const float inv_p0 = am_p0 > 0.f ? (448.f / am_p0) : 0.f;
+            const float inv_p1 = am_p1 > 0.f ? (448.f / am_p1) : 0.f;
+            sm.p[0][h][kp + 0] = (uint8_t) __nv_cvt_float_to_fp8(p0a * inv_p0, __NV_SATFINITE, __NV_E4M3);
+            sm.p[0][h][kp + 1] = (uint8_t) __nv_cvt_float_to_fp8(p0b * inv_p0, __NV_SATFINITE, __NV_E4M3);
+            sm.p[1][h][kp + 0] = (uint8_t) __nv_cvt_float_to_fp8(p1a * inv_p1, __NV_SATFINITE, __NV_E4M3);
+            sm.p[1][h][kp + 1] = (uint8_t) __nv_cvt_float_to_fp8(p1b * inv_p1, __NV_SATFINITE, __NV_E4M3);
+            if ((tid & 15) == 0) {
+                const float a = mo == -INFINITY ? 0.f : expf(mo - mn);
+                sm.alpha[h] = a;
+                sm.l[h] = sm.l[h] * a + ps;
+                sm.m[h] = mn;
+                sm.ps_sc[0][h] = am_p0 * (1.f / 448.f);
+                sm.ps_sc[1][h] = am_p1 * (1.f / 448.f);
+            }
+        }
+        // Wait for V cp.async; then launch NEXT tile's K+scales BEFORE P@V MMA so next K overlaps with P@V!
+        sdsa_cp_async_wait<0>();
+        __syncthreads();
+        const int32_t t_next = t0 + kAttnKeys;
+        const bool has_next = t_next < k1;
+        if (has_next) {
+            nt = min(kAttnKeys, k1 - t_next);
+            issue_k_sc(t_next, nt, k_idx0, k_idx1);
+        }
+
+        {
+            const float a0 = sm.alpha[g], a1 = sm.alpha[g + 8];
+            const float psc0 = sm.ps_sc[grp][g], psc1 = sm.ps_sc[grp][g + 8];
+            uint32_t pa[4];
+            pa[0] = *reinterpret_cast<const uint32_t*>(&sm.p[grp][g][4 * t]);
+            pa[1] = *reinterpret_cast<const uint32_t*>(&sm.p[grp][g + 8][4 * t]);
+            pa[2] = *reinterpret_cast<const uint32_t*>(&sm.p[grp][g][16 + 4 * t]);
+            pa[3] = *reinterpret_cast<const uint32_t*>(&sm.p[grp][g + 8][16 + 4 * t]);
+            const uint32_t bsel = (uint32_t) (g & 3) | ((uint32_t) ((g & 3) + 4) << 4);
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const int d4 = grp * 128 + wq * 32 + j * 8 + (g & 4);
+                const uint32_t r0 = *reinterpret_cast<const uint32_t*>(&sm.v[4 * t + 0][d4]);
+                const uint32_t r1 = *reinterpret_cast<const uint32_t*>(&sm.v[4 * t + 1][d4]);
+                const uint32_t r2 = *reinterpret_cast<const uint32_t*>(&sm.v[4 * t + 2][d4]);
+                const uint32_t r3 = *reinterpret_cast<const uint32_t*>(&sm.v[4 * t + 3][d4]);
+                const uint32_t b0 = __byte_perm(__byte_perm(r0, r1, bsel), __byte_perm(r2, r3, bsel), 0x5410u);
+                const uint32_t s0 = *reinterpret_cast<const uint32_t*>(&sm.v[16 + 4 * t + 0][d4]);
+                const uint32_t s1 = *reinterpret_cast<const uint32_t*>(&sm.v[16 + 4 * t + 1][d4]);
+                const uint32_t s2 = *reinterpret_cast<const uint32_t*>(&sm.v[16 + 4 * t + 2][d4]);
+                const uint32_t s3 = *reinterpret_cast<const uint32_t*>(&sm.v[16 + 4 * t + 3][d4]);
+                const uint32_t b1 = __byte_perm(__byte_perm(s0, s1, bsel), __byte_perm(s2, s3, bsel), 0x5410u);
+                float ot[4] = {};
+                mma_e4m3_s(ot, pa, b0, b1);
+                o[j][0] = o[j][0] * a0 + ot[0] * psc0;
+                o[j][1] = o[j][1] * a0 + ot[1] * psc0;
+                o[j][2] = o[j][2] * a1 + ot[2] * psc1;
+                o[j][3] = o[j][3] * a1 + ot[3] * psc1;
+            }
+        }
+        if (has_next) __syncthreads();
+    }
+
+    const float l0 = sm.l[g], l1 = g + 8 < kSdsaMaxHeads ? sm.l[g + 8] : 1.f;
+    float v0[8], v1[8];
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        v0[2 * j] = o[j][0] / l0;
+        v0[2 * j + 1] = o[j][1] / l0;
+        v1[2 * j] = o[j][2] / l1;
+        v1[2 * j + 1] = o[j][3] / l1;
+    }
+    const int r_glob = row_off + r;
+    if (g < heads) sdsa_emit_mxfp8_block32(v0, r_glob, g, grp, wq, t, heads, mx_codes, mx_scales);
+    if (g + 8 < heads) sdsa_emit_mxfp8_block32(v1, r_glob, g + 8, grp, wq, t, heads, mx_codes, mx_scales);
+}
+
 // Block per (head, row), 256 threads (1 per head dim): computes per-head chunk weights once in smem, reduces coalesced,
 // and writes fp32 (Q8 == false) or bit-exact Q8_1 blocks (Q8 == true, 1 warp = 32 values = 1 block).
 template <bool Q8>

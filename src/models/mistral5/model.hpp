@@ -109,11 +109,21 @@ public:
     int tp_rank() const { return tp_.tp_rank(); }
     bool tp_graph_ok() const { return !tp_.active() || tp_.supports_cuda_graph(); }
     core::TensorComm& tp_comm() { return tp_; }
+    bool tp_side_reduce_on() const { return tp_.active() && tp_side_.active() && tp_side_reduce_; }
     void tp_all_reduce(float* buf, size_t count, cudaStream_t stream) {
         if (tp_.active()) tp_.all_reduce_sum(buf, count, stream);
     }
+    void tp_all_reduce_decode(float* buf, size_t count, cudaStream_t stream) {
+        if (tp_.active()) tp_.all_reduce_sum_decode(buf, count, stream);
+    }
     void tp_all_reduce_bf16(uint16_t* buf, size_t count, cudaStream_t stream) {
         if (tp_.active()) tp_.all_reduce_sum_bf16(buf, count, stream);
+    }
+    void tp_all_reduce_i32(int32_t* buf, size_t count, cudaStream_t stream) {
+        if (tp_.active()) tp_.all_reduce_sum_i32(buf, count, stream);
+    }
+    void tp_side_all_reduce_decode(float* buf, size_t count, cudaStream_t stream) {
+        if (tp_side_.active()) tp_side_.all_reduce_sum_decode(buf, count, stream);
     }
     uint64_t next_tp_ckpt_id() { return ++tp_ckpt_seq_; }
     bool tp_send(const TpHeader& h, const void* payload = nullptr, size_t payload_bytes = 0, bool wait_ack = false,
@@ -127,9 +137,12 @@ public:
     const uint16_t* embedding() const { return embd_dev_; }
     const uint16_t* embedding_host() const { return embd_host_; }   ///< null when the table is in VRAM
     const Mx8& head() const { return head_; }
+    bool head_sharded() const { return head_sharded_; }
+    float* vhead_pack() const { return vhead_pack_; }
+    float* head_local() const { return head_local_; }
     /// The MTP block's head: the rows of the draft vocabulary's tokens (draft_map: a row's token), else the whole head
     /// (draft_map null).
-    const Mx8& draft_head() const { return dmap_ ? dhead_ : head_; }
+    const Mx8& draft_head() const { return dhead_.w ? dhead_ : head_; }
     const int32_t* draft_map() const { return dmap_; }
     const uint8_t* head_screen() const { return head_screen_; }
     const void* head_vproxy() const { return head_vproxy_; }
@@ -146,6 +159,7 @@ public:
     int device() const { return device_; }
     const model::LoadRequest& flags() const { return flags_; }
     int drafts() const { return drafts_; }   ///< the MTP's drafts after an anchor (0: no drafting)
+    int window_cap() const { return window_cap_; }  ///< verify window cap (up to 8 for PLD+/tree, 1 when --spec < 2)
     core::ExpertTier* tier() const { return tier_.get(); }
     TierExperts* experts() const { return experts_.get(); }
     /// The experts a prompt stages a layer (0: every expert is on the card) and the bytes of each slot.
@@ -200,12 +214,15 @@ private:
     void* device_buf(uint64_t bytes);
     void free_device_buf(const void* p);
     bool draft_vocab(std::string& err);
+    bool read_output_rows(const int32_t* ids, int64_t count, uint8_t* dst_dev, cudaStream_t stream, std::string& err) const;
     bool open_tier(const model::LoadRequest& req, uint64_t need, uint64_t free_b, core::LoadPlan& reads, std::string& err);
 
     Pack pack_;
     Geometry full_geo_{};
     core::TensorTpConfig tp_cfg_{};
     core::TensorComm tp_;
+    core::TensorComm tp_side_;
+    bool tp_side_reduce_ = false;
     uint64_t tp_ckpt_seq_ = 0;
     model::ModelDesc desc_;
     model::LoadRequest flags_;
@@ -213,12 +230,18 @@ private:
     MtpWeights mtp_w_;
     bool mtp_ = false;
     int drafts_ = 0;
+    int window_cap_ = 1;
     std::vector<void*> dev_;
     uint16_t* embd_host_ = nullptr;
     uint16_t* embd_dev_ = nullptr;
     Mx8 head_;
+    bool head_sharded_ = false;
+    uint64_t output_file_off_ = 0;
+    float* vhead_pack_ = nullptr;      // [window_rows()][256]: TP=2 sharded mx_vhead top-64 all-reduce buffer
+    float* head_local_ = nullptr;      // [window_rows()][head_.rows]: TP=2 local vocab-shard logits buffer
     Mx8 dhead_;
     int32_t* dmap_ = nullptr;
+    std::vector<int32_t> dmap_host_;
     uint8_t* head_screen_ = nullptr;   // the draft head's 2-bit copy (mx_screen)
     void* head_vproxy_ = nullptr;      // the verify head's 2-bit copy (mx_vhead)
     void* vhead_ws_ = nullptr;         // mx_vhead's scratch (zeroed on attach, self-zeroed per call)

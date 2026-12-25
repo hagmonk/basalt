@@ -36,9 +36,45 @@ constexpr uint64_t kMargin = 256 * kMiB;   // beside the path's own bytes: the p
 // A chunk's own bytes in a pass beside chunk 0: its streams and its rows.
 uint64_t pass_row_bytes(const Geometry& g) { return (uint64_t) kStreams * g.n_embd * 4 + 2 * 4; }
 
+struct LtPlan {
+    cublasLtMatmulDesc_t desc = nullptr;
+    cublasLtMatrixLayout_t lA = nullptr;
+    cublasLtMatrixLayout_t lB = nullptr;
+    cublasLtMatrixLayout_t lC = nullptr;
+    cublasLtMatmulAlgo_t algo{};
+};
+using LtPlanMap = std::unordered_map<uint64_t, LtPlan>;
+
+void destroy_lt_plans(void* p) {
+    auto* m = static_cast<LtPlanMap*>(p);
+    if (!m) return;
+    for (auto& kv : *m) {
+        if (kv.second.lC) cublasLtMatrixLayoutDestroy(kv.second.lC);
+        if (kv.second.lB) cublasLtMatrixLayoutDestroy(kv.second.lB);
+        if (kv.second.lA) cublasLtMatrixLayoutDestroy(kv.second.lA);
+        if (kv.second.desc) cublasLtMatmulDescDestroy(kv.second.desc);
+    }
+    delete m;
+}
+
 }  // namespace
 
-static_assert(PromptPath::kMaxChunk == kGridRows, "a grid chunk is one chunk of the prompt path");
+static_assert(PromptPath::kMaxChunk >= kGridRows && PromptPath::kMaxChunk % kGridRows == 0,
+              "kMaxChunk must be a multiple of kGridRows");
+
+int PromptPath::max_chunk() {
+    static const int cap = [] {
+        if (const char* e = std::getenv("MISTRAL5_CHUNK_32K")) return e[0] != '0' ? PromptPath::kMaxChunk : kGridRows;
+        int d = 0, maj = 0, min = 0;
+        if (cudaGetDevice(&d) == cudaSuccess &&
+            cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, d) == cudaSuccess &&
+            cudaDeviceGetAttribute(&min, cudaDevAttrComputeCapabilityMinor, d) == cudaSuccess &&
+            maj == 12 && min == 1)
+            return PromptPath::kMaxChunk;
+        return kGridRows;
+    }();
+    return cap;
+}
 
 PromptPath::PromptPath(Mistral5Model& m) : m_(m), w_(std::make_unique<Work>()) {}
 
@@ -46,10 +82,13 @@ PromptPath::~PromptPath() {
     if (copy_) cudaStreamSynchronize(copy_);
     if (aux_) cudaStreamSynchronize(aux_);
     free_all();
-    for (cudaEvent_t e : {copied_[0], copied_[1], done_[0], done_[1], staged_, fork_ev_, join_ev_})
+    for (cudaEvent_t e : {copied_[0], copied_[1], done_[0], done_[1], fork_ev_, join_ev_})
+        if (e) cudaEventDestroy(e);
+    for (cudaEvent_t e : staged_)
         if (e) cudaEventDestroy(e);
     if (io_h_) cudaFreeHost(io_h_);
-    if (lt_cache_) delete static_cast<std::unordered_map<uint64_t, cublasLtMatmulAlgo_t>*>(lt_cache_);
+    destroy_lt_plans(lt_cache_);
+    lt_cache_ = nullptr;
     if (lt_) cublasLtDestroy((cublasLtHandle_t) lt_);
     if (aux_blas_) cublasDestroy((cublasHandle_t) aux_blas_);
     if (blas_) cublasDestroy((cublasHandle_t) blas_);
@@ -126,12 +165,17 @@ bool PromptPath::init(std::string& err) {
         err = "cannot create the prompt's copy stream";
         return false;
     }
-    for (cudaEvent_t* e : {&copied_[0], &copied_[1], &done_[0], &done_[1], &staged_, &fork_ev_, &join_ev_})
+    for (cudaEvent_t* e : {&copied_[0], &copied_[1], &done_[0], &done_[1], &fork_ev_, &join_ev_})
         if (cudaEventCreateWithFlags(e, cudaEventDisableTiming) != cudaSuccess) {
-            err = "cannot create the prompt's events";
+            err = "cannot create the prompt path's events";
             return false;
         }
-    if (cudaHostAlloc((void**) &io_h_, (size_t) 2 * kMaxChunk * 4, cudaHostAllocDefault) != cudaSuccess) {
+    for (cudaEvent_t& e : staged_)
+        if (cudaEventCreateWithFlags(&e, cudaEventDisableTiming) != cudaSuccess) {
+            err = "cannot create the prompt path's events";
+            return false;
+        }
+    if (cudaHostAlloc((void**) &io_h_, (size_t) kStageRing * 2 * kMaxChunk * 4, cudaHostAllocDefault) != cudaSuccess) {
         io_h_ = nullptr;
         err = "cannot pin the prompt's staging";
         return false;
@@ -150,7 +194,7 @@ bool PromptPath::init(std::string& err) {
     cublasLtHandle_t lth = nullptr;
     if (cublasLtCreate(&lth) == CUBLAS_STATUS_SUCCESS) {
         lt_ = lth;
-        lt_cache_ = new std::unordered_map<uint64_t, cublasLtMatmulAlgo_t>();
+        lt_cache_ = new LtPlanMap();
     }
     return open_bounce(err);
 }
@@ -167,7 +211,7 @@ uint64_t PromptPath::buffer_bytes(const Geometry& g, int64_t context, int rows) 
     sum += mx::act_bytes(R, LT);
     sum += 2 * (uint64_t) g.n_moe * g.n_expert * sizeof(void*);
     sum += 2 * (uint64_t) R * g.n_embd * 2 + 2 * kBlasWorkspace;
-    sum += ExpertBufs::hidden_bytes(g, rows) + mx::act_bytes(R, g.n_ff) + 128 * (uint64_t) (g.n_ff >> 5);
+    sum += ExpertBufs::hidden_bytes(g, rows) + mx::act_bytes(R, g.n_ff_exp) + 128 * (uint64_t) (g.n_ff_exp >> 5);
     return sum + 32 * kMiB;   // the allocations' granules
 }
 
@@ -190,7 +234,7 @@ cudaError_t PromptPath::alloc_all() {
     eb_.bounds = (int32_t*) a((size_t) (g.n_expert + 1) * 4);
     eb_.tok = (int32_t*) a((size_t) P * 4), eb_.dst = (int32_t*) a((size_t) P * 4), eb_.exp = (int32_t*) a((size_t) P * 4);
     eb_.xq_h = a(ExpertBufs::hidden_bytes(g, rows_));
-    sh_xq_h_ = a(mx::act_bytes(R, g.n_ff) + 128 * (size_t) (g.n_ff >> 5));
+    sh_xq_h_ = a(mx::act_bytes(R, g.n_ff_exp) + 128 * (size_t) (g.n_ff_exp >> 5));
     eb_.blk = (int32_t*) a((size_t) (g.n_expert + 1) * 4);
     xq_lat_ = a(mx::act_bytes(R, LT));
     up_ptrs_ = (const void**) a((size_t) g.n_moe * g.n_expert * sizeof(void*));
@@ -231,11 +275,14 @@ void PromptPath::use(int s) {
 }
 
 bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& err) {
-    // the buffers' rows: the read's, in steps of kMinChunk, at most kMaxChunk
-    if (!began_) fit_ = kMaxChunk;   // a fresh read tries the widest buffers again
-    const int want = (rows > 4096 && m_.experts()->all_on_card())
+    // the buffers' rows: the read's, in steps of kMinChunk, at most max_chunk()
+    const int cap = max_chunk();
+    if (!began_) fit_ = cap;   // a fresh read tries the widest buffers again
+    const int want = (rows > kGridRows && m_.experts()->all_on_card())
         ? fit_
-        : std::min(fit_, (std::max(rows, 1) + kMinChunk - 1) / kMinChunk * kMinChunk);
+        : (rows > 4096 && m_.experts()->all_on_card())
+            ? std::min(fit_, kGridRows)
+            : std::min(fit_, (std::max(rows, 1) + kMinChunk - 1) / kMinChunk * kMinChunk);
     if (began_ && rows_ >= want) return true;
     if (cached_small_ && !began_ && want <= rows_ && !staging_ && m_.experts()->all_on_card()) {
         began_ = true;
@@ -361,6 +408,7 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
     bk::NativeExpertLayout L = bk::native_expert_layout(kTypeMxfp4, kTypeMxfp4, g.n_latent, g.n_ff_exp);
     bk::native_expert_gateless(L, g.clamp);
     eb_.neuron_major = m_.experts()->zeroskip_mode() == 3;
+    eb_.up_neuron_major = m_.experts()->up_neuron_major();
     ram_.assign((size_t) NL, {});
     std::vector<const void*> up((size_t) NL * NE), dn((size_t) NL * NE);
     for (int l = 0; l < NL; ++l) {
@@ -531,7 +579,7 @@ bool PromptPath::begin_exact(cudaStream_t st, int chunk_rows, int passes, std::s
 bool PromptPath::end(cudaStream_t st, std::string& err) {
     if (!began_) return true;
     began_ = false;
-    if (!staging_ && m_.experts()->all_on_card()) {
+    if (!staging_ && m_.experts()->all_on_card() && rows_ <= kGridRows) {
         size_t free_b = 0, total_b = 0;
         if (rows_ <= kMinChunk ||
             (core::gpu_mem_info(&free_b, &total_b) == cudaSuccess && free_b >= 8ull * (1ull << 30))) {
@@ -568,25 +616,29 @@ bool PromptPath::restore_tier(cudaStream_t st, std::string& err) {
 }
 
 void PromptPath::stage(const int32_t* tokens, int rows, int64_t pos0, cudaStream_t st) {
-    cudaEventSynchronize(staged_);
+    const int slot = stage_i_++ & (kStageRing - 1);
+    cudaEventSynchronize(staged_[slot]);
+    int32_t* io = io_h_ + (size_t) slot * 2 * kMaxChunk;
     for (int i = 0; i < rows; ++i) {
-        io_h_[i] = tokens ? tokens[i] : 0;
-        io_h_[kMaxChunk + i] = (int32_t) (pos0 + i);
+        io[i] = tokens ? tokens[i] : 0;
+        io[kMaxChunk + i] = (int32_t) (pos0 + i);
     }
     Work& w = *w_;
-    cudaMemcpyAsync(w.io, io_h_, (size_t) rows * 4, cudaMemcpyHostToDevice, st);
-    cudaMemcpyAsync(w.io + w.R, io_h_ + kMaxChunk, (size_t) rows * 4, cudaMemcpyHostToDevice, st);
-    cudaEventRecord(staged_, st);
+    cudaMemcpyAsync(w.io, io, (size_t) rows * 4, cudaMemcpyHostToDevice, st);
+    cudaMemcpyAsync(w.io + w.R, io + kMaxChunk, (size_t) rows * 4, cudaMemcpyHostToDevice, st);
+    cudaEventRecord(staged_[slot], st);
 }
 
 void PromptPath::stage_batch(const int32_t* tokens, const int32_t* positions, int rows, cudaStream_t st) {
-    cudaEventSynchronize(staged_);
-    std::copy(tokens, tokens + rows, io_h_);
-    std::copy(positions, positions + rows, io_h_ + kMaxChunk);
+    const int slot = stage_i_++ & (kStageRing - 1);
+    cudaEventSynchronize(staged_[slot]);
+    int32_t* io = io_h_ + (size_t) slot * 2 * kMaxChunk;
+    std::copy(tokens, tokens + rows, io);
+    std::copy(positions, positions + rows, io + kMaxChunk);
     Work& w = *w_;
-    cudaMemcpyAsync(w.io, io_h_, (size_t) rows * 4, cudaMemcpyHostToDevice, st);
-    cudaMemcpyAsync(w.io + w.R, io_h_ + kMaxChunk, (size_t) rows * 4, cudaMemcpyHostToDevice, st);
-    cudaEventRecord(staged_, st);
+    cudaMemcpyAsync(w.io, io, (size_t) rows * 4, cudaMemcpyHostToDevice, st);
+    cudaMemcpyAsync(w.io + w.R, io + kMaxChunk, (size_t) rows * 4, cudaMemcpyHostToDevice, st);
+    cudaEventRecord(staged_[slot], st);
 }
 
 void PromptPath::issue(int l) {
@@ -703,64 +755,66 @@ mx::Product PromptPath::one(const Mx8& m, const void* act, int rows) const {
 void PromptPath::lt_gemm(bool nv4, const void* w_codes, const void* w_scales, const void* a_codes, const void* a_scales,
                          int M, int N, int K, float alpha, void* y, bool out_bf16, cudaStream_t st) {
     const auto lt = static_cast<cublasLtHandle_t>(lt_);
-    cublasLtMatmulDesc_t desc = nullptr;
-    if (cublasLtMatmulDescCreate(&desc, CUBLAS_COMPUTE_32F, CUDA_R_32F) != CUBLAS_STATUS_SUCCESS)
-        throw std::runtime_error("mistral5 prompt lt_gemm: desc create failed");
-    const cublasOperation_t opT = CUBLAS_OP_T, opN = CUBLAS_OP_N;
-    const cublasLtMatmulMatrixScale_t sm = nv4 ? CUBLASLT_MATMUL_MATRIX_SCALE_VEC16_UE4M3
-                                               : CUBLASLT_MATMUL_MATRIX_SCALE_VEC32_UE8M0;
-    cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_TRANSA, &opT, sizeof(opT));
-    cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_TRANSB, &opN, sizeof(opN));
-    cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_A_SCALE_MODE, &sm, sizeof(sm));
-    cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_B_SCALE_MODE, &sm, sizeof(sm));
-    cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_A_SCALE_POINTER, &w_scales, sizeof(w_scales));
-    cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_B_SCALE_POINTER, &a_scales, sizeof(a_scales));
-
-    const cudaDataType_t dt_in = nv4 ? CUDA_R_4F_E2M1 : CUDA_R_8F_E4M3;
-    const cudaDataType_t dt_out = out_bf16 ? CUDA_R_16BF : CUDA_R_32F;
-    cublasLtMatrixLayout_t lA = nullptr, lB = nullptr, lC = nullptr;
-    cublasLtMatrixLayoutCreate(&lA, dt_in, (uint64_t) K, (uint64_t) M, (int64_t) K);
-    cublasLtMatrixLayoutCreate(&lB, dt_in, (uint64_t) K, (uint64_t) N, (int64_t) K);
-    cublasLtMatrixLayoutCreate(&lC, dt_out, (uint64_t) M, (uint64_t) N, (int64_t) M);
-
-    auto* cache = static_cast<std::unordered_map<uint64_t, cublasLtMatmulAlgo_t>*>(lt_cache_);
+    auto* cache = static_cast<LtPlanMap*>(lt_cache_);
     const uint64_t key = ((uint64_t) nv4 << 63) | ((uint64_t) out_bf16 << 62) |
                          ((uint64_t) (M & 0xFFFFFu) << 40) | ((uint64_t) (N & 0xFFFFFu) << 20) | (uint64_t) (K & 0xFFFFFu);
-    cublasLtMatmulAlgo_t algo{};
-    bool has_algo = false;
+    LtPlan* plan = nullptr;
     if (cache) {
-        if (auto it = cache->find(key); it != cache->end()) {
-            algo = it->second;
-            has_algo = true;
-        }
+        if (auto it = cache->find(key); it != cache->end()) plan = &it->second;
     }
-    if (!has_algo) {
+    LtPlan local{};
+    if (!plan) {
+        if (cublasLtMatmulDescCreate(&local.desc, CUBLAS_COMPUTE_32F, CUDA_R_32F) != CUBLAS_STATUS_SUCCESS)
+            throw std::runtime_error("mistral5 prompt lt_gemm: desc create failed");
+        const cublasOperation_t opT = CUBLAS_OP_T, opN = CUBLAS_OP_N;
+        const cublasLtMatmulMatrixScale_t sm = nv4 ? CUBLASLT_MATMUL_MATRIX_SCALE_VEC16_UE4M3
+                                                   : CUBLASLT_MATMUL_MATRIX_SCALE_VEC32_UE8M0;
+        cublasLtMatmulDescSetAttribute(local.desc, CUBLASLT_MATMUL_DESC_TRANSA, &opT, sizeof(opT));
+        cublasLtMatmulDescSetAttribute(local.desc, CUBLASLT_MATMUL_DESC_TRANSB, &opN, sizeof(opN));
+        cublasLtMatmulDescSetAttribute(local.desc, CUBLASLT_MATMUL_DESC_A_SCALE_MODE, &sm, sizeof(sm));
+        cublasLtMatmulDescSetAttribute(local.desc, CUBLASLT_MATMUL_DESC_B_SCALE_MODE, &sm, sizeof(sm));
+        cublasLtMatmulDescSetAttribute(local.desc, CUBLASLT_MATMUL_DESC_A_SCALE_POINTER, &w_scales, sizeof(w_scales));
+        cublasLtMatmulDescSetAttribute(local.desc, CUBLASLT_MATMUL_DESC_B_SCALE_POINTER, &a_scales, sizeof(a_scales));
+
+        const cudaDataType_t dt_in = nv4 ? CUDA_R_4F_E2M1 : CUDA_R_8F_E4M3;
+        const cudaDataType_t dt_out = out_bf16 ? CUDA_R_16BF : CUDA_R_32F;
+        cublasLtMatrixLayoutCreate(&local.lA, dt_in, (uint64_t) K, (uint64_t) M, (int64_t) K);
+        cublasLtMatrixLayoutCreate(&local.lB, dt_in, (uint64_t) K, (uint64_t) N, (int64_t) K);
+        cublasLtMatrixLayoutCreate(&local.lC, dt_out, (uint64_t) M, (uint64_t) N, (int64_t) M);
+
         cublasLtMatmulPreference_t pref = nullptr;
         cublasLtMatmulPreferenceCreate(&pref);
         const size_t ws_b = kBlasWorkspace;
         cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &ws_b, sizeof(ws_b));
         cublasLtMatmulHeuristicResult_t res{};
         int nres = 0;
-        const cublasStatus_t hs = cublasLtMatmulAlgoGetHeuristic(lt, desc, lA, lB, lC, lC, pref, 1, &res, &nres);
+        const cublasStatus_t hs = cublasLtMatmulAlgoGetHeuristic(lt, local.desc, local.lA, local.lB, local.lC, local.lC,
+                                                                 pref, 1, &res, &nres);
         cublasLtMatmulPreferenceDestroy(pref);
         if (hs != CUBLAS_STATUS_SUCCESS || nres == 0) {
-            cublasLtMatrixLayoutDestroy(lA);
-            cublasLtMatrixLayoutDestroy(lB);
-            cublasLtMatrixLayoutDestroy(lC);
-            cublasLtMatmulDescDestroy(desc);
+            cublasLtMatrixLayoutDestroy(local.lA);
+            cublasLtMatrixLayoutDestroy(local.lB);
+            cublasLtMatrixLayoutDestroy(local.lC);
+            cublasLtMatmulDescDestroy(local.desc);
             throw std::runtime_error("mistral5 prompt lt_gemm: heuristic failed (" + std::to_string((int) hs) + ")");
         }
-        algo = res.algo;
-        if (cache) (*cache)[key] = algo;
+        local.algo = res.algo;
+        if (cache) plan = &cache->emplace(key, local).first->second;
+        else plan = &local;
+    } else {
+        cublasLtMatmulDescSetAttribute(plan->desc, CUBLASLT_MATMUL_DESC_A_SCALE_POINTER, &w_scales, sizeof(w_scales));
+        cublasLtMatmulDescSetAttribute(plan->desc, CUBLASLT_MATMUL_DESC_B_SCALE_POINTER, &a_scales, sizeof(a_scales));
     }
 
     const float beta = 0.0f;
-    const cublasStatus_t ms = cublasLtMatmul(lt, desc, &alpha, w_codes, lA, a_codes, lB, &beta, y, lC, y, lC, &algo,
-                                             blas_ws_, kBlasWorkspace, st);
-    cublasLtMatrixLayoutDestroy(lA);
-    cublasLtMatrixLayoutDestroy(lB);
-    cublasLtMatrixLayoutDestroy(lC);
-    cublasLtMatmulDescDestroy(desc);
+    const cublasStatus_t ms = cublasLtMatmul(lt, plan->desc, &alpha, w_codes, plan->lA, a_codes, plan->lB, &beta,
+                                             y, plan->lC, y, plan->lC, &plan->algo, blas_ws_, kBlasWorkspace, st);
+    if (!cache) {
+        cublasLtMatrixLayoutDestroy(local.lA);
+        cublasLtMatrixLayoutDestroy(local.lB);
+        cublasLtMatrixLayoutDestroy(local.lC);
+        cublasLtMatmulDescDestroy(local.desc);
+    }
     if (ms != CUBLAS_STATUS_SUCCESS)
         throw std::runtime_error("mistral5 prompt lt_gemm: matmul failed (" + std::to_string((int) ms) + ")");
 }
@@ -847,14 +901,16 @@ void PromptPath::mx8_lt_from(const Mx8& m, const uint8_t* ac, const uint8_t* as,
 }
 
 void PromptPath::mlp(const Mx8& up, const Mx8& down, const float* x, int rows, float* y, cudaStream_t st) {
+    const bool is_shared = up.rows <= m_.geo().n_ff_exp;
     if (m_.prefill_lt() && lt_ && up.mx8_lt && down.mx8_lt) {
         uint8_t* ac = xq_codes();
         uint8_t* as = xq_scales(rows, (int) up.K);
         quantize_f32_to_mxfp8_lt(x, rows, (int) up.K, ac, as, st);
         const size_t u_wsc = ((size_t) up.rows * (size_t) up.K + 15) & ~(size_t) 15;
-        uint16_t* h_bf16 = reinterpret_cast<uint16_t*>(w_->proj);
+        // Dense MLP layers have no concurrent MoE, so reuse eb_.xq_h for h_bf16 and w_->proj for MXFP8 H.
+        uint16_t* h_bf16 = reinterpret_cast<uint16_t*>(is_shared ? static_cast<void*>(w_->proj) : eb_.xq_h);
         lt_gemm(false, up.mx8_lt, up.mx8_lt + u_wsc, ac, as, (int) up.rows, rows, (int) up.K, 1.0f, h_bf16, true, st);
-        uint8_t* hc = static_cast<uint8_t*>(sh_xq_h_ ? sh_xq_h_ : eb_.xq_h);
+        uint8_t* hc = static_cast<uint8_t*>(is_shared ? (sh_xq_h_ ? sh_xq_h_ : eb_.xq_h) : static_cast<void*>(w_->proj));
         uint8_t* hs = hc + (((size_t) rows * (size_t) up.rows + 15) & ~(size_t) 15);
         relu2_bf16_to_mxfp8_lt(h_bf16, rows, (int) up.rows, m_.geo().clamp, hc, hs, st);
         const size_t d_wsc = ((size_t) down.rows * (size_t) down.K + 15) & ~(size_t) 15;
@@ -865,7 +921,7 @@ void PromptPath::mlp(const Mx8& up, const Mx8& down, const float* x, int rows, f
     if (up.nv4) mx::quantize_tokens_nvfp4(x, rows, up.K, up.K, xq_, st);
     else mx::quantize_tokens(x, rows, up.K, up.K, xq_, st);
     mx::Product u = one(up, xq_, rows);
-    void* h_act = sh_xq_h_ ? sh_xq_h_ : eb_.xq_h;
+    void* h_act = (is_shared && sh_xq_h_) ? sh_xq_h_ : eb_.xq_h;
     u.relu2_act = h_act;
     u.relu2_nvfp4 = down.nv4 != nullptr;
     u.relu2_rows = rows;
@@ -879,12 +935,13 @@ void PromptPath::mlp(const Mx8& up, const Mx8& down, const float* x, int rows, f
 }
 
 void PromptPath::mlp_preq(const Mx8& up, const Mx8& down, int rows, float* y, cudaStream_t st) {
+    const bool is_shared = up.rows <= m_.geo().n_ff_exp;
     if (m_.prefill_lt() && lt_ && up.mx8_lt && down.mx8_lt) {
         const size_t u_wsc = ((size_t) up.rows * (size_t) up.K + 15) & ~(size_t) 15;
-        uint16_t* h_bf16 = reinterpret_cast<uint16_t*>(w_->proj);
+        uint16_t* h_bf16 = reinterpret_cast<uint16_t*>(is_shared ? static_cast<void*>(w_->proj) : eb_.xq_h);
         lt_gemm(false, up.mx8_lt, up.mx8_lt + u_wsc, xq_codes(), xq_scales(rows, (int) up.K),
                 (int) up.rows, rows, (int) up.K, 1.0f, h_bf16, true, st);
-        uint8_t* hc = static_cast<uint8_t*>(sh_xq_h_ ? sh_xq_h_ : eb_.xq_h);
+        uint8_t* hc = static_cast<uint8_t*>(is_shared ? (sh_xq_h_ ? sh_xq_h_ : eb_.xq_h) : static_cast<void*>(w_->proj));
         uint8_t* hs = hc + (((size_t) rows * (size_t) up.rows + 15) & ~(size_t) 15);
         relu2_bf16_to_mxfp8_lt(h_bf16, rows, (int) up.rows, m_.geo().clamp, hc, hs, st);
         const size_t d_wsc = ((size_t) down.rows * (size_t) down.K + 15) & ~(size_t) 15;
@@ -893,7 +950,7 @@ void PromptPath::mlp_preq(const Mx8& up, const Mx8& down, int rows, float* y, cu
     }
     plan_rows(rows, st);
     mx::Product u = one(up, xq_, rows);
-    void* h_act = sh_xq_h_ ? sh_xq_h_ : eb_.xq_h;
+    void* h_act = (is_shared && sh_xq_h_) ? sh_xq_h_ : eb_.xq_h;
     u.relu2_act = h_act;
     u.relu2_nvfp4 = down.nv4 != nullptr;
     u.relu2_rows = rows;
@@ -907,12 +964,13 @@ void PromptPath::mlp_preq(const Mx8& up, const Mx8& down, int rows, float* y, cu
 }
 
 void PromptPath::mlp_preq_bf16(const Mx8& up, const Mx8& down, int rows, uint16_t* y, cudaStream_t st) {
+    const bool is_shared = up.rows <= m_.geo().n_ff_exp;
     if (m_.prefill_lt() && lt_ && up.mx8_lt && down.mx8_lt) {
         const size_t u_wsc = ((size_t) up.rows * (size_t) up.K + 15) & ~(size_t) 15;
-        uint16_t* h_bf16 = reinterpret_cast<uint16_t*>(w_->proj);
+        uint16_t* h_bf16 = reinterpret_cast<uint16_t*>(is_shared ? static_cast<void*>(w_->proj) : eb_.xq_h);
         lt_gemm(false, up.mx8_lt, up.mx8_lt + u_wsc, xq_codes(), xq_scales(rows, (int) up.K),
                 (int) up.rows, rows, (int) up.K, 1.0f, h_bf16, true, st);
-        uint8_t* hc = static_cast<uint8_t*>(sh_xq_h_ ? sh_xq_h_ : eb_.xq_h);
+        uint8_t* hc = static_cast<uint8_t*>(is_shared ? (sh_xq_h_ ? sh_xq_h_ : eb_.xq_h) : static_cast<void*>(w_->proj));
         uint8_t* hs = hc + (((size_t) rows * (size_t) up.rows + 15) & ~(size_t) 15);
         relu2_bf16_to_mxfp8_lt(h_bf16, rows, (int) up.rows, m_.geo().clamp, hc, hs, st);
         const size_t d_wsc = ((size_t) down.rows * (size_t) down.K + 15) & ~(size_t) 15;
@@ -921,7 +979,7 @@ void PromptPath::mlp_preq_bf16(const Mx8& up, const Mx8& down, int rows, uint16_
     }
     plan_rows(rows, st);
     mx::Product u = one(up, xq_, rows);
-    void* h_act = sh_xq_h_ ? sh_xq_h_ : eb_.xq_h;
+    void* h_act = (is_shared && sh_xq_h_) ? sh_xq_h_ : eb_.xq_h;
     u.relu2_act = h_act;
     u.relu2_nvfp4 = down.nv4 != nullptr;
     u.relu2_rows = rows;
@@ -1067,7 +1125,8 @@ void PromptPath::aux_route_preq_lo(const uint16_t* x_lo, int rows, const uint16_
 }
 
 size_t ExpertBufs::hidden_bytes(const Geometry& g, int rows) {
-    return std::max(mx::act_bytes((int64_t) rows * g.n_used, g.n_ff_exp), mx::act_bytes(rows, g.n_ff));
+    return std::max({mx::act_bytes((int64_t) rows * g.n_used, g.n_ff_exp), mx::act_bytes(rows, g.n_ff),
+                     (size_t) rows * (size_t) g.n_ff * 2});
 }
 
 namespace {
@@ -1088,7 +1147,7 @@ int prefill_w4a4_mode() {
 
 void expert_products(const Geometry& g, const ExpertBufs& b, const unsigned long long* up_blobs,
                      const unsigned long long* dn_blobs, const void* xq_lat, int64_t lat_rows, const int32_t* ids, int rows,
-                     int64_t max_pairs, float* out, cudaStream_t st) {
+                     int64_t max_pairs, float* out, cudaStream_t st, uint16_t* out_bf16) {
     const int NE = g.n_expert, LT = g.n_latent, F = g.n_ff_exp;
     const int w4a4 = prefill_w4a4_mode();
     const bool up_nv4 = w4a4 >= 3;
@@ -1110,6 +1169,7 @@ void expert_products(const Geometry& g, const ExpertBufs& b, const unsigned long
     up.blocks = up_fast ? mx::max_blocks(max_pairs, NE) : mx::max_blocks_w4(max_pairs, NE);
     up.ids = b.tok;
     up.w_mxfp4 = true;
+    up.neuron_major = b.up_neuron_major;
     up.a_mxfp4 = up_w4a4;
     up.a_nvfp4_split = up_nv4;
     up.out_scale = up_nv4 ? (1.0f / 512.0f) : 1.0f;
@@ -1134,7 +1194,8 @@ void expert_products(const Geometry& g, const ExpertBufs& b, const unsigned long
     dn.act_rows = max_pairs;
     dn.ids = nullptr;
     dn.dst_ids = b.dst;
-    dn.dst = out;
+    dn.dst = out_bf16 ? nullptr : out;
+    dn.dst_bf16 = out_bf16;
     dn.ld_dst = LT;
     mx::run(dn, st);
 }
@@ -1153,8 +1214,21 @@ void PromptPath::experts(int l, const int32_t* ids, int rows, float* out, cudaSt
     if (staging_) cudaStreamWaitEvent(st, copied_[l & 1], 0);
     expert_products(g, eb_, reinterpret_cast<const unsigned long long*>(up_ptrs_ + (size_t) l * NE),
                     reinterpret_cast<const unsigned long long*>(dn_ptrs_ + (size_t) l * NE), xq_lat_, rows, ids, rows,
-                    (int64_t) rows * g.n_used, out, st);
+                    (int64_t) rows * g.n_used, out, st, nullptr);
     if (staging_ && !hold_) {   // only the last chunk releases the layer's staging
+        cudaEventRecord(done_[l & 1], st);
+        if (l + 2 < g.n_moe) issue(l + 2);
+    }
+}
+
+void PromptPath::experts_bf16(int l, const int32_t* ids, int rows, uint16_t* out_bf16, cudaStream_t st) {
+    const Geometry& g = m_.geo();
+    const int NE = g.n_expert;
+    if (staging_) cudaStreamWaitEvent(st, copied_[l & 1], 0);
+    expert_products(g, eb_, reinterpret_cast<const unsigned long long*>(up_ptrs_ + (size_t) l * NE),
+                    reinterpret_cast<const unsigned long long*>(dn_ptrs_ + (size_t) l * NE), xq_lat_, rows, ids, rows,
+                    (int64_t) rows * g.n_used, nullptr, st, out_bf16);
+    if (staging_ && !hold_) {
         cudaEventRecord(done_[l & 1], st);
         if (l + 2 < g.n_moe) issue(l + 2);
     }

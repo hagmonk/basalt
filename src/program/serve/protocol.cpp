@@ -424,9 +424,38 @@ int Runtime::init_protocol() {
                 p = (size_t) (e - cut_text.c_str());
                 if (p < cut_text.size() && cut_text[p] == ',') ++p;
             }
+            struct TokCacheEntry {
+                std::string text;
+                std::string plain_text;
+                std::string cut_text;
+                bool sp = false;
+                std::vector<int32_t> tids;
+            };
+            static std::vector<TokCacheEntry> tok_cache;   // reader-thread only; exact-match BPE memo for warm replay
             std::vector<int32_t> tids;
-            std::string terr;
-            if (!text_tokenizer.encode(payload, sp, spans, cuts, tids, terr)) { line_out = "ERR_GENT tokenizer: " + terr; return true; }
+            bool hit = false;
+            for (size_t ci = 0; ci < tok_cache.size(); ++ci) {
+                const TokCacheEntry& e = tok_cache[ci];
+                if (e.sp == sp && e.text.size() == payload.size() && e.plain_text == plain_text &&
+                    e.cut_text == cut_text && e.text == payload) {
+                    tids = e.tids;
+                    if (ci + 1 < tok_cache.size()) {
+                        TokCacheEntry tmp = std::move(tok_cache[ci]);
+                        tok_cache.erase(tok_cache.begin() + (ptrdiff_t) ci);
+                        tok_cache.push_back(std::move(tmp));
+                    }
+                    hit = true;
+                    break;
+                }
+            }
+            if (!hit) {
+                std::string terr;
+                if (!text_tokenizer.encode(payload, sp, spans, cuts, tids, terr)) { line_out = "ERR_GENT tokenizer: " + terr; return true; }
+                if (payload.size() <= (4u << 20)) {
+                    while (tok_cache.size() >= 4) tok_cache.erase(tok_cache.begin());
+                    tok_cache.push_back({payload, plain_text, cut_text, sp, tids});
+                }
+            }
             if (tids.empty()) { line_out = "ERR_GENT empty prompt"; return true; }
             if (tk[0] == "PROMPT") {
                 const size_t n = tids.size();

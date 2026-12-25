@@ -10,15 +10,185 @@
 #include "basalt/log.hpp"
 
 #include <algorithm>
+#include <condition_variable>
+#include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <mutex>
+#include <thread>
+#include <vector>
+#ifdef __linux__
+#include <sys/mman.h>
+#endif
 
 namespace basalt::models::mistral5 {
 
 namespace {
 constexpr int kCellFormat = 0x4d35;   // a conversation image of this model's cells: the range's bytes as they lie
+
+// Page-align the address (glibc malloc prepends a 16-byte header on mmap chunks) so madvise does not fail with EINVAL.
+void advise_hugepage(void* p, size_t n) {
+#if defined(__linux__) && defined(MADV_HUGEPAGE)
+    if (n < (2ull << 20)) return;
+    const uintptr_t base = reinterpret_cast<uintptr_t>(p);
+    const uintptr_t aligned = (base + 4095ull) & ~4095ull;
+    if (aligned < base + n) madvise(reinterpret_cast<void*>(aligned), (base + n) - aligned, MADV_HUGEPAGE);
+#else
+    (void) p;
+    (void) n;
+#endif
 }
+
+// Direct GPU copy over host page tables (ATS/HMM) bypasses the 60 GB/s copy engine cap on GB10 UMA (~107 GB/s).
+bool has_uma_host_pt() {
+    static const bool enabled = []() {
+        if (const char* e = std::getenv("MISTRAL5_UMA_KV_COPY")) return e[0] != '0';
+        int dev = 0, integrated = 0, host_pt = 0;
+        if (cudaGetDevice(&dev) != cudaSuccess) return false;
+        if (cudaDeviceGetAttribute(&integrated, cudaDevAttrIntegrated, dev) != cudaSuccess) return false;
+        if (cudaDeviceGetAttribute(&host_pt, cudaDevAttrPageableMemoryAccessUsesHostPageTables, dev) != cudaSuccess)
+            return false;
+        return integrated != 0 && host_pt != 0;
+    }();
+    return enabled;
+}
+
+struct CellTransferPool {
+    static constexpr size_t kChunk = 16ull << 20;
+    std::mutex mu;
+    uint8_t* buf[2] = {nullptr, nullptr};
+
+    // Persistent worker pool avoids per-chunk thread spawn overhead while parallelizing page faults and memcpy.
+    std::mutex work_mu;
+    std::condition_variable cv, done_cv;
+    std::vector<std::thread> workers;
+    uint8_t* dst = nullptr;
+    const uint8_t* src = nullptr;
+    size_t len = 0;
+    uint64_t gen = 0;
+    int pending = 0;
+    int nthreads = 0;
+    bool prefault_mode = false;
+    bool stop = false;
+
+    bool init_bounce() {
+        if (buf[0]) return true;
+        if (cudaHostAlloc(&buf[0], kChunk, cudaHostAllocDefault) != cudaSuccess) {
+            buf[0] = nullptr;
+            return false;
+        }
+        if (cudaHostAlloc(&buf[1], kChunk, cudaHostAllocDefault) != cudaSuccess) {
+            cudaFreeHost(buf[0]);
+            buf[0] = buf[1] = nullptr;
+            return false;
+        }
+        return true;
+    }
+
+    void ensure_workers() {
+        if (nthreads > 0) return;
+        const unsigned hc = std::thread::hardware_concurrency();
+        nthreads = (int) std::max(1u, std::min(8u, hc ? hc : 1u));
+        if (nthreads <= 1) return;
+        workers.reserve((size_t) nthreads);
+        for (int i = 0; i < nthreads; ++i) {
+            workers.emplace_back([this, i]() {
+                uint64_t seen = 0;
+                for (;;) {
+                    uint8_t* d;
+                    const uint8_t* s;
+                    size_t l;
+                    bool pf;
+                    {
+                        std::unique_lock<std::mutex> lk(work_mu);
+                        cv.wait(lk, [&]() { return stop || gen != seen; });
+                        if (stop) return;
+                        seen = gen;
+                        d = dst;
+                        s = src;
+                        l = len;
+                        pf = prefault_mode;
+                    }
+                    const size_t per = (l + (size_t) nthreads - 1) / (size_t) nthreads;
+                    const size_t s0 = (size_t) i * per;
+                    if (s0 < l) {
+                        const size_t n = std::min(per, l - s0);
+                        if (pf) {
+                            // Touch 1 byte per 4 KiB page on CPU before GPU write to prevent 0.6 GB/s HMM fault storms.
+                            volatile uint8_t* vp = d + s0;
+                            for (size_t off = 0; off < n; off += 4096) vp[off] = 0;
+                            vp[n - 1] = 0;
+                        } else {
+                            std::memcpy(d + s0, s + s0, n);
+                        }
+                    }
+                    {
+                        std::lock_guard<std::mutex> lk(work_mu);
+                        if (--pending == 0) done_cv.notify_one();
+                    }
+                }
+            });
+        }
+    }
+
+    void run_parallel(uint8_t* d, const uint8_t* s, size_t l, bool pf) {
+        if (l < (2ull << 20)) {
+            if (pf) {
+                volatile uint8_t* vp = d;
+                for (size_t off = 0; off < l; off += 4096) vp[off] = 0;
+                if (l > 0) vp[l - 1] = 0;
+            } else {
+                std::memcpy(d, s, l);
+            }
+            return;
+        }
+        ensure_workers();
+        if (nthreads <= 1) {
+            if (pf) {
+                volatile uint8_t* vp = d;
+                for (size_t off = 0; off < l; off += 4096) vp[off] = 0;
+                vp[l - 1] = 0;
+            } else {
+                std::memcpy(d, s, l);
+            }
+            return;
+        }
+        {
+            std::lock_guard<std::mutex> lk(work_mu);
+            dst = d;
+            src = s;
+            len = l;
+            prefault_mode = pf;
+            pending = nthreads;
+            ++gen;
+        }
+        cv.notify_all();
+        std::unique_lock<std::mutex> lk(work_mu);
+        done_cv.wait(lk, [&]() { return pending == 0; });
+    }
+
+    void copy(uint8_t* d, const uint8_t* s, size_t l) { run_parallel(d, s, l, false); }
+    void prefault(uint8_t* d, size_t l) { run_parallel(d, nullptr, l, true); }
+
+    ~CellTransferPool() {
+        if (!workers.empty()) {
+            {
+                std::lock_guard<std::mutex> lk(work_mu);
+                stop = true;
+            }
+            cv.notify_all();
+            for (auto& w : workers) w.join();
+        }
+        if (buf[0]) cudaFreeHost(buf[0]);
+        if (buf[1]) cudaFreeHost(buf[1]);
+    }
+};
+
+CellTransferPool& cell_transfer_pool() {
+    static CellTransferPool pool;
+    return pool;
+}
+}  // namespace
 
 bool Session::ensure(int64_t positions, bool& refused, std::string& err) {
     refused = false;
@@ -151,6 +321,7 @@ model::Result Session::running_state(int64_t pos, bool save, core::RunningState&
     if (save) {
         if (stale_ || backed_ == 0) return {model::Status::Error, "mistral5: the conversation has no state to save"};
         if (!prompt_end(err) || !settle(pos, err)) return {model::Status::Error, "mistral5: " + err};
+        normalize_gconv();
     } else if (model::Result r = ensured(std::max<int64_t>(backed_, std::max<int64_t>(pos, 1))); !r.ok()) {
         return r;
     }
@@ -192,6 +363,8 @@ model::Result Session::running_restored(int64_t pos, const uint8_t* head) {
     hist_.resize((size_t) std::min<int64_t>(pos, (int64_t) hist_.size()));
     win_pos_ = pos;
     win_rows_ = 0;
+    gconv_head_ = 0;
+    gconv_inplace_ = false;
     mtp_next_ = m_.mtp() && pos > 0 ? pos - 1 : 0;
     head_rows_ = 0;
     vhead_.record(false, 0);
@@ -209,50 +382,47 @@ model::Result Session::save_cells(std::vector<core::ConversationKv>& kv, int64_t
     k.cells = positions;
     k.head_dim = cs_;
     k.k.resize_for_overwrite((size_t) positions * (size_t) cs_);
-    // Copy via a small pinned bounce buffer on stream_ rather than legacy stream 0 cudaMemcpy into pageable host memory,
-    // avoiding stream-0 stalls behind concurrent batch windows and 500-900 ms pageable VMM D2H stalls on unified memory.
-    constexpr size_t kChunk = 4ull << 20;
-    struct PinnedBounce {
-        std::mutex mu;
-        uint8_t* buf[2] = {nullptr, nullptr};
-        bool init() {
-            if (buf[0]) return true;
-            if (cudaHostAlloc(&buf[0], kChunk, cudaHostAllocDefault) != cudaSuccess) {
-                buf[0] = nullptr;
-                return false;
-            }
-            if (cudaHostAlloc(&buf[1], kChunk, cudaHostAllocDefault) != cudaSuccess) {
-                cudaFreeHost(buf[0]);
-                buf[0] = buf[1] = nullptr;
-                return false;
-            }
+    CellTransferPool& bounce = cell_transfer_pool();
+    if (has_uma_host_pt()) {
+        std::lock_guard<std::mutex> lk(bounce.mu);
+        // Advise THP and CPU-prefault all segments BEFORE launching GPU ATS copies so madvise() never
+        // takes mmap_lock / fires MMU notifiers while uma_copy_bytes is executing on the GPU.
+        k.k.visit(0, k.k.size(), [&](uint8_t* p, size_t n, size_t) {
+            advise_hugepage(p, n);
+            bounce.prefault(p, n);
             return true;
-        }
-        ~PinnedBounce() {
-            if (buf[0]) cudaFreeHost(buf[0]);
-            if (buf[1]) cudaFreeHost(buf[1]);
-        }
-    };
-    static PinnedBounce bounce;
+        });
+        if (!k.k.visit(0, k.k.size(), [&](uint8_t* p, size_t n, size_t at) {
+                uma_copy_bytes(p, cells_ + at, n, stream_);
+                return true;
+            }))
+            return {model::Status::Error, "mistral5: reading the cells back failed"};
+        if (cudaStreamSynchronize(stream_) != cudaSuccess)
+            return {model::Status::Error, "mistral5: reading the cells back failed"};
+        kv.push_back(std::move(k));
+        return {};
+    }
+    // Non-UMA fallback: double-buffered 16 MiB pinned bounce + THP + multi-threaded memcpy.
     std::lock_guard<std::mutex> lk(bounce.mu);
-    const bool use_bounce = bounce.init();
+    const bool use_bounce = bounce.init_bounce();
     if (!k.k.visit(0, k.k.size(), [&](uint8_t* p, size_t n, size_t at) {
+            advise_hugepage(p, n);
             if (!use_bounce) return core::device_copy(p, cells_ + at, n, cudaMemcpyDeviceToHost) == cudaSuccess;
             size_t off = 0;
             int cur = 0;
-            size_t first_len = std::min(n, kChunk);
+            const size_t first_len = std::min(n, CellTransferPool::kChunk);
             if (cudaMemcpyAsync(bounce.buf[0], cells_ + at, first_len, cudaMemcpyDeviceToHost, stream_) != cudaSuccess)
                 return false;
             while (off < n) {
-                const size_t len = std::min(n - off, kChunk);
+                const size_t len = std::min(n - off, CellTransferPool::kChunk);
                 const size_t next_off = off + len;
                 if (cudaStreamSynchronize(stream_) != cudaSuccess) return false;
                 if (next_off < n) {
-                    const size_t nlen = std::min(n - next_off, kChunk);
+                    const size_t nlen = std::min(n - next_off, CellTransferPool::kChunk);
                     if (cudaMemcpyAsync(bounce.buf[1 - cur], cells_ + at + next_off, nlen, cudaMemcpyDeviceToHost, stream_) != cudaSuccess)
                         return false;
                 }
-                std::memcpy(p + off, bounce.buf[cur], len);
+                bounce.copy(p + off, bounce.buf[cur], len);
                 off = next_off;
                 cur = 1 - cur;
             }
@@ -270,10 +440,35 @@ model::Result Session::restore_cells(const std::vector<core::ConversationKv>& kv
         return {model::Status::Error, "mistral5: a parked conversation has other cells"};
     if (model::Result r = ensured(std::max<int64_t>(positions, 1)); !r.ok()) return r;
     if (cudaStreamSynchronize(stream_) != cudaSuccess) return {model::Status::Error, "mistral5: the session stream failed"};
-    if (!kv[0].k.visit(0, (size_t) positions * (size_t) cs_, [&](const uint8_t* p, size_t n, size_t at) {
-            return core::device_copy(cells_ + at, p, n, cudaMemcpyHostToDevice) == cudaSuccess;
-        }))
-        return {model::Status::Error, "mistral5: writing the cells back failed"};
+    if (has_uma_host_pt()) {
+        if (!kv[0].k.visit(0, (size_t) positions * (size_t) cs_, [&](const uint8_t* p, size_t n, size_t at) {
+                uma_copy_bytes(cells_ + at, p, n, stream_);
+                return true;
+            }))
+            return {model::Status::Error, "mistral5: writing the cells back failed"};
+        if (cudaStreamSynchronize(stream_) != cudaSuccess)
+            return {model::Status::Error, "mistral5: writing the cells back failed"};
+    } else {
+        CellTransferPool& bounce = cell_transfer_pool();
+        std::lock_guard<std::mutex> lk(bounce.mu);
+        const bool use_bounce = bounce.init_bounce();
+        if (!kv[0].k.visit(0, (size_t) positions * (size_t) cs_, [&](const uint8_t* p, size_t n, size_t at) {
+                if (!use_bounce) return core::device_copy(cells_ + at, p, n, cudaMemcpyHostToDevice) == cudaSuccess;
+                size_t off = 0;
+                int cur = 0;
+                while (off < n) {
+                    const size_t len = std::min(n - off, CellTransferPool::kChunk);
+                    bounce.copy(bounce.buf[cur], p + off, len);
+                    if (off > 0 && cudaStreamSynchronize(stream_) != cudaSuccess) return false;
+                    if (cudaMemcpyAsync(cells_ + at + off, bounce.buf[cur], len, cudaMemcpyHostToDevice, stream_) != cudaSuccess)
+                        return false;
+                    off += len;
+                    cur = 1 - cur;
+                }
+                return cudaStreamSynchronize(stream_) == cudaSuccess;
+            }))
+            return {model::Status::Error, "mistral5: writing the cells back failed"};
+    }
     if (m_.tp_leader()) {
         const size_t total_b = (size_t) positions * (size_t) cs_;
         TpHeader h{};

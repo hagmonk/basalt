@@ -24,9 +24,19 @@ bool Session::score_prompt_logprobs(Work& w, const float* hn, const int32_t* tar
     const int V = g_.n_vocab;
     const int max_step = std::min(kRows, 8);
     std::vector<float> host((size_t) max_step * bk::kLogprobStride);
+    const bool send_rpc = m_.head_sharded() && m_.tp_leader() && (&w == &w_);
     for (int i = 0; i < count; i += max_step) {
         const int m = std::min(max_step, count - i);
-        mx8(w, m_.head(), hn + (size_t) i * E, m, logits_, true);
+        if (send_rpc) {
+            TpHeader h{};
+            h.op = (uint8_t) TpOp::ExactHead;
+            h.flags = 1;
+            h.slot = (uint16_t) slot_id_;
+            h.aux = (uint32_t) m;
+            h.pos = i;
+            if (!m_.tp_send(h, nullptr, 0, false, &err)) return false;
+        }
+        run_head(w, hn + (size_t) i * E, m, logits_, false);
         if (cudaMemcpyAsync(pick_ + 16, targets + i, (size_t) m * sizeof(int32_t), cudaMemcpyHostToDevice, stream_) != cudaSuccess) {
             err = "prompt logprobs target copy failed";
             return false;
@@ -170,6 +180,8 @@ bool Session::prefill_step(const int32_t* tokens, const float* embeds, int& rows
 }
 
 // The prompt path's room back to the tier, before windows decode.
+int Session::prefill_window_rows() const { return m_.slots() > 1 ? PromptPath::max_chunk() : 0; }
+
 bool Session::prompt_end(std::string& err) {
     if (m_.tp_leader() && prompt_->began()) {
         TpHeader h{};
@@ -225,11 +237,12 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
         // short tail that waits for a whole sweep of the staging
         const int left = r.n_tokens - t0;
         // Keep a short final read on the same window kernels as a single-chunk pass.
-        const int tail = left % PromptPath::kMaxChunk;
+        const int mc = PromptPath::max_chunk();
+        const int tail = left % mc;
         const int bulk = left > tail && tail <= chunk_from() ? left - tail : left;
-        const int chunks = (bulk + PromptPath::kMaxChunk - 1) / PromptPath::kMaxChunk;
+        const int chunks = (bulk + mc - 1) / mc;
         const int passes_left = (chunks + prompt_->pass_limit() - 1) / prompt_->pass_limit();
-        int n = std::min(bulk, (chunks + passes_left - 1) / passes_left * PromptPath::kMaxChunk);
+        int n = std::min(bulk, (chunks + passes_left - 1) / passes_left * mc);
         if (t0 > 0 && !settle(at, err)) return {model::Status::Error, "mistral5: " + err};
         if (!prefill_step(r.tokens + t0, nullptr, n, at, windows, err)) return {model::Status::Error, "mistral5: " + err};
         if (n == 0) break;   // a stop inside the pass: its rows are not in
@@ -264,11 +277,12 @@ model::Result Session::prompt_logprobs(const int32_t* tokens, int n, std::vector
     bool windows = false;
     for (int t0 = 0; t0 < score_n;) {
         const int left = score_n - t0;
-        const int tail = left % PromptPath::kMaxChunk;
+        const int mc = PromptPath::max_chunk();
+        const int tail = left % mc;
         const int bulk = left > tail && tail <= chunk_from() ? left - tail : left;
-        const int chunks = (bulk + PromptPath::kMaxChunk - 1) / PromptPath::kMaxChunk;
+        const int chunks = (bulk + mc - 1) / mc;
         const int passes_left = (chunks + prompt_->pass_limit() - 1) / prompt_->pass_limit();
-        int step = std::min(bulk, (chunks + passes_left - 1) / passes_left * PromptPath::kMaxChunk);
+        int step = std::min(bulk, (chunks + passes_left - 1) / passes_left * mc);
         if (t0 > 0 && !settle(t0, err)) return {model::Status::Error, "mistral5: " + err};
         if (!prefill_step(tokens + t0, nullptr, step, t0, windows, err, tokens + t0 + 1, out.data() + t0))
             return {model::Status::Error, "mistral5: " + err};
@@ -356,7 +370,7 @@ model::Result Session::prefill_embeddings(const float* rows, int n_rows, int64_t
     const int E = g_.n_embd;
     bool windows = false;
     for (int t0 = 0; t0 < n_rows;) {
-        int n = std::min(PromptPath::kMaxChunk, n_rows - t0);
+        int n = std::min(PromptPath::max_chunk(), n_rows - t0);
         if (t0 > 0 && !settle(pos + t0, err)) return {model::Status::Error, "mistral5: " + err};
         if (!prefill_step(nullptr, rows + (size_t) t0 * E, n, pos + t0, windows, err))
             return {model::Status::Error, "mistral5: " + err};

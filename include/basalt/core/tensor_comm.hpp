@@ -17,6 +17,7 @@ struct TensorTpConfig {
     int tp_rank = 0;
     std::string master_addr = "127.0.0.1:29560";
     std::string backend = "nccl";   // "nccl" (default, CUDA-graph capturable) or "tcp" (single-GPU 2-process test mode)
+    bool decode_bf16 = true;        // BASALT_TP_DECODE_BF16=1: BF16 wire precision for decode FP32 collectives (<=65536)
     int connect_timeout_s = 180;
 
     bool active() const { return tp_size > 1; }
@@ -40,6 +41,8 @@ public:
     bool is_leader() const { return tp_size_ > 1 && tp_rank_ == 0; }
     bool is_worker() const { return tp_size_ > 1 && tp_rank_ > 0; }
     bool supports_cuda_graph() const;
+    bool decode_bf16() const;
+    const char* backend_name() const;
 
     /// TCP control channel (`TCP_NODELAY`) between Rank 0 and Rank 1 for deterministic lockstep session commands.
     bool send_raw(const void* data, size_t bytes, std::string& err);
@@ -48,7 +51,9 @@ public:
     /// In-place elementwise sum across all TP ranks on `stream`. Marks `pdl_state().plain = 1` so any subsequent
     /// `launch_pdl` kernel waits for the collective to complete before reading `buf`. Throws `std::runtime_error` on error.
     void all_reduce_sum(float* buf, size_t count, cudaStream_t stream);
+    void all_reduce_sum_decode(float* buf, size_t count, cudaStream_t stream);
     void all_reduce_sum_bf16(uint16_t* buf, size_t count, cudaStream_t stream);
+    void all_reduce_sum_i32(int32_t* buf, size_t count, cudaStream_t stream);
 
 private:
     struct Impl;
@@ -56,5 +61,10 @@ private:
     int tp_size_ = 1;
     int tp_rank_ = 0;
 };
+
+namespace detail {
+void tp_cast_f32_to_bf16(const float* src, uint16_t* dst, size_t count, cudaStream_t stream);
+void tp_cast_bf16_to_f32(const uint16_t* src, float* dst, size_t count, cudaStream_t stream);
+}  // namespace detail
 
 }  // namespace basalt::core

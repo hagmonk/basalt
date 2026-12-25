@@ -26,6 +26,7 @@
 #include <map>
 #include <set>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace basalt::models::mistral5 {
@@ -138,6 +139,10 @@ struct BatchScratch {
     kernels::SamplerParams rows_p[kBatchCap];   // the slots' settings batch_draw_together found for this window
     uint64_t stage_n = 0;
     bool vhead = false;
+    std::map<std::vector<uint64_t>, uint64_t> tp_graph_ids;
+    std::set<std::vector<uint64_t>> tp_direct;
+    std::unordered_map<uint64_t, core::CapturedGraph> tp_graphs;
+    uint64_t next_tp_graph_id = 1;
     std::vector<void*> bufs;
     model::BatchShared shared;
     ~BatchScratch();
@@ -165,16 +170,15 @@ public:
     ExpertCounts expert_counts() const override;
     std::vector<CardExperts> experts_by_card() const override;
     bool expert_map(int64_t& total, std::vector<uint8_t>& homes, std::vector<uint32_t>& routed) override;
-    int max_window() const override { return m_.drafts() > 0 ? m_.drafts() + 1 : 1; }
+    int max_window() const override { return m_.drafts() > 0 ? m_.window_cap() : 1; }
+    int min_lookup_extend_drafts() const override { return 3; }
     int max_verify_window() const override { return kRows; }
     bool copy_drafts() const override { return true; }
     std::pair<int, int> routed_experts() const override { return {g_.n_used, g_.n_expert}; }
     // the rounds shaped by what they measured: a draft row runs where the round's cost model says it pays (the drafter's
     // history follows every kept row, drafted or not)
     bool measured_rounds() const override { return true; }
-    // a batch window runs its launches directly: its composition (each slot's rows and keys' bound) rarely repeats, and a
-    // graph's capture and instantiation cost more than the launches it saves
-    bool batch_captured() const override { return false; }
+    bool batch_captured() const override;
 
     // session_state.cpp: the cells from the model's KV pool, the conversation's state for checkpoints and swaps
     model::Result kv_back(int64_t positions) override;
@@ -201,7 +205,7 @@ public:
         if (!is_sm121 || slots <= 1) return m_.batch_rows();
         static const int cap5 = [] {
             if (const char* e = std::getenv("MISTRAL5_ROUND_ROWS_5")) return std::atoi(e);
-            return 1;
+            return 2;
         }();
         if (slots >= 5 && cap5 > 0) return std::min(m_.batch_rows(), slots * cap5);
         return m_.batch_rows();
@@ -218,7 +222,7 @@ public:
     model::Result prefill_chunk(const model::PrefillRequest& r) override;
     /// With other slots: a read's chunks on the grid, each read on the serving thread between their rounds (never beside
     /// them: the prompt path lends the expert tier the windows read, and gives it back before the next round).
-    int prefill_window_rows() const override { return m_.slots() > 1 ? kGridRows : 0; }
+    int prefill_window_rows() const override;
     int prefill_beside_rows() const override { return std::numeric_limits<int>::max(); }
     model::Result encode_image(const uint8_t* data, size_t bytes, std::vector<float>& rows, int& n_rows,
                                model::ImageGrid& grid) override;
@@ -232,6 +236,8 @@ protected:
     model::BatchShared& batch_shared() override;
     cudaStream_t batch_stream() const override { return stream_; }
     bool batch_reserve(const model::DecodeRequest& r, std::string& err) override;
+    void batch_reserve_begin() override;
+    bool batch_reserve_end(bool ok, std::string& err) override;
     bool batch_stage(const model::BatchView& v, model::GraphLru<core::CapturedGraph>::Key& key, std::string& err) override;
     bool batch_forward(const model::BatchView& v, std::string& err) override;
     void batch_take(const model::BatchView& v, int i) override;
@@ -278,6 +284,8 @@ private:
                  bool use_vhead = false, const float* host_embeds = nullptr);
     bool check(std::string& err);
     void mx8(Work& w, const Mx8& m, const float* x, int rows, float* y, bool quantize = true);
+    void mx8_xq(const Mx8& m, const void* xq, int rows, float* y);
+    void run_head(Work& w, const float* hx, int rows, float* out_logits, bool use_vhead);
     /// y [rows][ld_y] = x [rows][K] . w^T, w BF16 [n_out][K]: a window's on the BF16 GEMV, a prompt chunk's on the tensor cores.
     void bf16(const uint16_t* w, int64_t n_out, int64_t K, const float* x, int rows, float* y, int64_t ld_y);
     void body(Work& w, int rows, int head, int64_t keys, bool window, int only_block = -1, bool use_vhead = false);
@@ -296,6 +304,8 @@ private:
     void moe_route(Work& w, const MoeWeights& mw, const float* x, int rows, bool ring);
     void decode_send(Work& w, const MoeWeights& mw, int rows, bool ring);
     void decode_own(Work& w, const MoeWeights& mw, int rows);
+    void decode_own_fused(Work& w, const MoeWeights& mw, int rows, float* out);
+    void decode_own_tp_sum(Work& w, const MoeWeights& mw, int rows, float* lat_partial);
     int chunk_from() const;
     /// Up to `rows` rows through the prompt path; `rows` comes back as those taken (the path's buffers may hold fewer).
     bool prefill_step(const int32_t* tokens, const float* embeds, int& rows, int64_t pos0, bool& windows, std::string& err,
@@ -330,7 +340,9 @@ private:
     bool tp_draft_batch(Session* const* all_sessions, int total_slots, int most, int64_t most_keys,
                         const TpDraftBatchItem* items, int count, std::string& err);
     bool tp_batch_decode(Session* const* all_sessions, int total_slots, int total_rows, const TpBatchSeg* segs,
-                         int seg_count, const int32_t* tokens, const int32_t* positions, std::string& err);
+                         int seg_count, const int32_t* tokens, const int32_t* positions, TpGraphMode gmode,
+                         uint64_t gid, bool any_head, bool use_vhead, std::string& err);
+    bool tp_exact_head(int row0, int n_rows, bool from_end, std::string& err);
     bool tp_batch_prompt(Session* const* all_sessions, int total_slots, int total_rows, int chunk_rows,
                          const TpBatchSeg* segs, int seg_count, const int32_t* tokens, const int32_t* positions,
                          std::string& err);
@@ -392,6 +404,12 @@ private:
     std::vector<Seg> segs_;                  // the leader's, while a batch window is staged and run
     bool any_head_ = false;
     bool batch_prompt_ = false;              // batched short prompts running on PromptPath (> batch_rows())
+    bool batch_capture_ok_ = false;          // true on uniform 1-row batch steps safe for CUDA graph capture
+    int batch_draw_mode_ = 0;                // 0=per-slot, 1=wide shared, 2=all-greedy, 3=narrow sorted
+    uint8_t gconv_head_ = 0;                 // circular ring head in {0,1,2} for 3-tap gconv_ history
+    bool gconv_inplace_ = false;             // last rows==1 mega step updated gconv_ in-place (skip gdp_conv_commit)
+    void normalize_gconv();
+    static bool gdp_decode_mega_on();
 };
 
 }  // namespace basalt::models::mistral5

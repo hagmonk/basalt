@@ -26,8 +26,9 @@ bool Session::mtp_history(Work& w, int64_t pos0, int rows, const int32_t* next, 
     const MtpWeights& mt = *m_.mtp();
     const int E = g_.n_embd;
     const bool chunk = &w != &w_;
-    for (int r0 = 0; r0 < rows; r0 += w.R) {
-        const int n = std::min(w.R, rows - r0);
+    const int step = chunk ? std::min(w.R, 4096) : w.R;
+    for (int r0 = 0; r0 < rows; r0 += step) {
+        const int n = std::min(step, rows - r0);
         if (chunk) prompt_->stage(next + r0, n, pos0 + r0, stream_);
         else stage(w, next + r0, n, pos0 + r0);
         embed_rows(m_.embedding(), w.io, n, E, w.xr, stream_);
@@ -111,26 +112,53 @@ void Session::draft_rows(int rows, int n, int64_t keys) {
         mtp_concat(w.xa, j == 0 ? b.dr.hin : w.hn, mt.enorm, mt.hnorm, eps, rows, E, b.dr.cat, stream_);
         mx8(w, mt.eh, b.dr.cat, rows, b.dr.x);
         bk::rms_norm_rows(b.dr.x, mt.moe.norm, rows, E, eps, w.xr, stream_);
-        moe_route(w, mt.moe, w.xr, rows, false);
+        const bool fused_moe = !m_.tp_active() && mt.moe.lat_up.mx8.w != nullptr && m_.experts()->all_on_card();
+        const bool tp_side_done = m_.tp_side_reduce_on() && m_.experts()->all_on_card();
+        const bool tp_sum_moe = m_.tp_active() && !tp_side_done && m_.experts()->all_on_card();
+        if (!fused_moe && !tp_sum_moe && !tp_side_done) moe_route(w, mt.moe, w.xr, rows, false);
         cudaEventRecord(fork_ev_, stream_);
         cudaStreamWaitEvent(side_, fork_ev_, 0);
         std::swap(stream_, side_);
         {
             const bk::PdlScope pdl(true, true);
-            decode_own(w, mt.moe, rows);
-            if (m_.tp_active()) moe_sum_only(w, mt.moe, rows, false, w.upd + (size_t) rows * E, stream_);
+            if (fused_moe) {
+                moe_route(w, mt.moe, w.xr, rows, false);
+                decode_own_fused(w, mt.moe, rows, w.routed);
+            } else if (tp_side_done) {
+                moe_route(w, mt.moe, w.xr, rows, false);
+                decode_own_tp_sum(w, mt.moe, rows, w.latn);
+                m_.tp_side_all_reduce_decode(w.latn, (size_t) rows * g_.n_latent, stream_);
+                bk::rms_norm_rows(w.latn, mt.moe.lat_norm, rows, g_.n_latent, eps, w.lat, stream_);
+                if (mt.moe.lat_up.mx8.w) {
+                    bk::native_quantize_q8_1(w.lat, w.exq, g_.n_latent, rows, stream_);
+                    mx8_xq(mt.moe.lat_up.mx8, w.exq, rows, w.routed);
+                } else {
+                    bf16(mt.moe.lat_up.w, E, g_.n_latent, w.lat, rows, w.routed, E);
+                }
+            } else if (tp_sum_moe) {
+                moe_route(w, mt.moe, w.xr, rows, false);
+                decode_own_tp_sum(w, mt.moe, rows, w.upd + (size_t) rows * E);
+            } else {
+                decode_own(w, mt.moe, rows);
+                if (m_.tp_active()) moe_sum_only(w, mt.moe, rows, false, w.upd + (size_t) rows * E, stream_);
+            }
         }
         std::swap(stream_, side_);
         cudaEventRecord(join_ev_, side_);
         bk::rms_norm_rows(b.dr.x, mt.attn_norm, rows, E, eps, w.xa, stream_);
         sdsa(w, mt.sdsa, mtp_cache_, w.xa, rows, pos, keys, w.upd, false, kMtpState);
-        m_.tp_all_reduce(w.upd, (size_t) rows * E, stream_);
+        m_.tp_all_reduce_decode(w.upd, (size_t) rows * E, stream_);
         add(b.dr.x, w.upd, b.dr.res, (int64_t) rows * E, stream_);
         bk::rms_norm_rows(b.dr.res, mt.ffn_norm, rows, E, eps, w.xf, stream_);
         shared_expert(w, mt.moe, w.xf, rows, w.upd);
-        cudaStreamWaitEvent(stream_, join_ev_, 0);
-        if (m_.tp_active()) moe_reduce_and_up(w, mt.moe, rows, w.upd, w.routed);
-        else moe_finish(w, mt.moe, rows, false, w.routed);
+        if (tp_side_done) {
+            m_.tp_all_reduce_decode(w.upd, (size_t) rows * E, stream_);
+            cudaStreamWaitEvent(stream_, join_ev_, 0);
+        } else {
+            cudaStreamWaitEvent(stream_, join_ev_, 0);
+            if (m_.tp_active()) moe_reduce_and_up(w, mt.moe, rows, w.upd, w.routed);
+            else if (!fused_moe) moe_finish(w, mt.moe, rows, false, w.routed);
+        }
         add(w.routed, w.upd, w.upd, (int64_t) rows * E, stream_);
         add(w.upd, b.dr.res, w.upd, (int64_t) rows * E, stream_);
         bk::rms_norm_rows(w.upd, mt.norm, rows, E, eps, w.hn, stream_);
@@ -139,7 +167,7 @@ void Session::draft_rows(int rows, int n, int64_t keys) {
             const char* e = std::getenv("MISTRAL5_VHEAD_DRAFT");
             return !e || e[0] != '0';
         }();
-        if (vhead_draft && !m_.draft_map() && m_.head_vproxy() && m_.vhead_ws() &&
+        if (vhead_draft && !m_.draft_map() && !m_.head_sharded() && m_.head_vproxy() && m_.vhead_ws() &&
             bk::mx_vhead_supported(E, (int) head.rows, rows)) {
             bk::native_quantize_q8_1(w.hn, w.xq, E, rows, stream_);
             bk::mx_vhead(m_.head_vproxy(), head.w, w.xq, b.logits, E, (int) head.rows, rows, m_.vhead_ws(), stream_);
@@ -185,7 +213,7 @@ model::Result Session::draft_batch(model::ModelSession* const* peers, const int3
         cudaDeviceProp prop{};
         const bool is_sm121 = cudaGetDevice(&dev) == cudaSuccess && cudaGetDeviceProperties(&prop, dev) == cudaSuccess &&
                               prop.major == 12 && prop.minor == 1;
-        return is_sm121 ? 1 : 0;
+        return is_sm121 ? 2 : 0;
     }();
     {
         const int hist_cap = std::min(kHistoryRows, b.w.R);
@@ -324,22 +352,52 @@ void Session::draft_chain(int n, int64_t keys) {
         bk::rms_norm_rows(ds_.x, mt.moe.norm, 1, E, eps, w.xr, stream_);
         // the routed experts read the block's input before its mixer: they run on the side stream beside the attention and
         // the shared expert (as a window's blocks)
+        const bool fused_moe = !m_.tp_active() && mt.moe.lat_up.mx8.w != nullptr && m_.experts()->all_on_card();
+        const bool tp_side_done = m_.tp_side_reduce_on() && m_.experts()->all_on_card();
+        const bool tp_sum_moe = m_.tp_active() && !tp_side_done && m_.experts()->all_on_card();
         cudaEventRecord(fork_ev_, stream_);
         cudaStreamWaitEvent(side_, fork_ev_, 0);
         std::swap(stream_, side_);
-        moe_start(w, mt.moe, w.xr, 1, false);   // the experts on the card: no wait on the host's
-        if (m_.tp_active()) moe_sum_only(w, mt.moe, 1, false, w.upd + (size_t) E, stream_);
+        if (fused_moe) {
+            const bk::PdlScope pdl(true, true);
+            moe_route(w, mt.moe, w.xr, 1, false);
+            decode_own_fused(w, mt.moe, 1, w.routed);
+        } else if (tp_side_done) {
+            const bk::PdlScope pdl(true, true);
+            moe_route(w, mt.moe, w.xr, 1, false);
+            decode_own_tp_sum(w, mt.moe, 1, w.latn);
+            m_.tp_side_all_reduce_decode(w.latn, (size_t) g_.n_latent, stream_);
+            bk::rms_norm_rows(w.latn, mt.moe.lat_norm, 1, g_.n_latent, eps, w.lat, stream_);
+            if (mt.moe.lat_up.mx8.w) {
+                bk::native_quantize_q8_1(w.lat, w.exq, g_.n_latent, 1, stream_);
+                mx8_xq(mt.moe.lat_up.mx8, w.exq, 1, w.routed);
+            } else {
+                bf16(mt.moe.lat_up.w, E, g_.n_latent, w.lat, 1, w.routed, E);
+            }
+        } else if (tp_sum_moe) {
+            const bk::PdlScope pdl(true, true);
+            moe_route(w, mt.moe, w.xr, 1, false);
+            decode_own_tp_sum(w, mt.moe, 1, w.upd + (size_t) E);
+        } else {
+            moe_start(w, mt.moe, w.xr, 1, false);   // the experts on the card: no wait on the host's
+            if (m_.tp_active()) moe_sum_only(w, mt.moe, 1, false, w.upd + (size_t) E, stream_);
+        }
         std::swap(stream_, side_);
         cudaEventRecord(join_ev_, side_);
         bk::rms_norm_rows(ds_.x, mt.attn_norm, 1, E, eps, w.xa, stream_);
         sdsa(w, mt.sdsa, mtp_cache_, w.xa, 1, pos, keys, w.upd);
-        m_.tp_all_reduce(w.upd, (size_t) E, stream_);
+        m_.tp_all_reduce_decode(w.upd, (size_t) E, stream_);
         add(ds_.x, w.upd, ds_.res, E, stream_);
         bk::rms_norm_rows(ds_.res, mt.ffn_norm, 1, E, eps, w.xf, stream_);
         shared_expert(w, mt.moe, w.xf, 1, w.upd);
-        cudaStreamWaitEvent(stream_, join_ev_, 0);
-        if (m_.tp_active()) moe_reduce_and_up(w, mt.moe, 1, w.upd, w.routed);
-        else moe_finish(w, mt.moe, 1, false, w.routed);
+        if (tp_side_done) {
+            m_.tp_all_reduce_decode(w.upd, (size_t) E, stream_);
+            cudaStreamWaitEvent(stream_, join_ev_, 0);
+        } else {
+            cudaStreamWaitEvent(stream_, join_ev_, 0);
+            if (m_.tp_active()) moe_reduce_and_up(w, mt.moe, 1, w.upd, w.routed);
+            else if (!fused_moe) moe_finish(w, mt.moe, 1, false, w.routed);
+        }
         add(w.routed, w.upd, w.upd, E, stream_);
         add(w.upd, ds_.res, w.upd, E, stream_);
         bk::rms_norm_rows(w.upd, mt.norm, 1, E, eps, w.hn, stream_);

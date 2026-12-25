@@ -457,7 +457,7 @@ __device__ __forceinline__ void emit_read_pair(const StreamRead& rd, int r, int 
 }
 
 // (W = 3072, 1536 bfloat162 pairs = 3 pairs/thread -> 128B full-cacheline coalesced loads/stores).
-__global__ void __launch_bounds__(512, 3) step_rows_bf16_vec2_kernel(const StepArgs<uint16_t, uint16_t> a,
+__global__ void __launch_bounds__(512, 2) step_rows_bf16_vec2_kernel(const StepArgs<uint16_t, uint16_t> a,
                                                                      const StepVec2Ext ext) {
     __shared__ float part[2][16];
     bk::pdl_wait();
@@ -493,8 +493,21 @@ __global__ void __launch_bounds__(512, 3) step_rows_bf16_vec2_kernel(const StepA
         return lo | (hi << 16);
     };
 
+    float hw[kStreams];
+    if (ext.h_base_out) {
+#pragma unroll
+        for (int s = 0; s < kStreams; ++s)
+            hw[s] = sigmoidf(ext.h_base_read[s]) * (1.0f - a.max_forget * sigmoidf(-ext.h_base_retain[s]));
+    }
+    float f[2][kStreams];
+#pragma unroll
+    for (int j = 0; j < 2; ++j)
+#pragma unroll
+        for (int s = 0; s < kStreams; ++s) f[j][s] = j < a.reads ? sigmoidf(a.read[j].logit[s]) : 0.f;
+
     const bool do_write = (ext.write_prev != nullptr || a.write != nullptr) && !ext.skip_store;
-    float2 v[kStreams][3];
+    float2 o[2][3];
+    float ss[2] = {0.f, 0.f};
 #pragma unroll
     for (int k = 0; k < 3; ++k) {
         const int p = k * 512 + tid;
@@ -509,6 +522,8 @@ __global__ void __launch_bounds__(512, 3) step_rows_bf16_vec2_kernel(const StepA
                 u.y += ub.y;
             }
         }
+        float hx = 0.f, hy = 0.f;
+        float tx0 = 0.f, ty0 = 0.f, tx1 = 0.f, ty1 = 0.f;
 #pragma unroll
         for (int s = 0; s < kStreams; ++s) {
             float2 xs = unpack2(x2[(size_t) s * W2 + p]);
@@ -521,55 +536,33 @@ __global__ void __launch_bounds__(512, 3) step_rows_bf16_vec2_kernel(const StepA
                 xs.y = xs.y * ret[s] + u.y * wr[s];
             }
             if (do_write) x2[(size_t) s * W2 + p] = pack2(xs.x, xs.y);
-            v[s][k] = xs;
-        }
-    }
-    if (ext.h_base_out) {
-        float hw[kStreams];
-#pragma unroll
-        for (int s = 0; s < kStreams; ++s)
-            hw[s] = sigmoidf(ext.h_base_read[s]) * (1.0f - a.max_forget * sigmoidf(-ext.h_base_retain[s]));
-#pragma unroll
-        for (int k = 0; k < 3; ++k) {
-            const int p = k * 512 + tid;
-            float hx = 0.f, hy = 0.f;
-#pragma unroll
-            for (int s = 0; s < kStreams; ++s) {
-                hx += hw[s] * v[s][k].x;
-                hy += hw[s] * v[s][k].y;
+            if (ext.h_base_out) {
+                hx += hw[s] * xs.x;
+                hy += hw[s] * xs.y;
             }
+            if (a.reads > 0) {
+                tx0 += f[0][s] * xs.x;
+                ty0 += f[0][s] * xs.y;
+                if (a.reads > 1) {
+                    tx1 += f[1][s] * xs.x;
+                    ty1 += f[1][s] * xs.y;
+                }
+            }
+        }
+        if (ext.h_base_out) {
             if (ext.h_base_bf16)
                 __stcs(reinterpret_cast<uint32_t*>(ext.h_base_out) + (size_t) r * W2 + p, pack2(hx, hy));
             else
                 __stcs(reinterpret_cast<float2*>(ext.h_base_out) + (size_t) r * W2 + p, make_float2(hx, hy));
         }
+        o[0][k] = make_float2(tx0, ty0);
+        o[1][k] = make_float2(tx1, ty1);
+        ss[0] += tx0 * tx0 + ty0 * ty0;
+        ss[1] += tx1 * tx1 + ty1 * ty1;
     }
     if (a.reads == 0) {
         bk::pdl_launch_dependents();
         return;
-    }
-
-    float f[2][kStreams];
-#pragma unroll
-    for (int j = 0; j < 2; ++j)
-#pragma unroll
-        for (int s = 0; s < kStreams; ++s) f[j][s] = j < a.reads ? sigmoidf(a.read[j].logit[s]) : 0.f;
-
-    float2 o[2][3];
-    float ss[2] = {0.f, 0.f};
-#pragma unroll
-    for (int k = 0; k < 3; ++k) {
-#pragma unroll
-        for (int j = 0; j < 2; ++j) {
-            float tx = 0.f, ty = 0.f;
-#pragma unroll
-            for (int s = 0; s < kStreams; ++s) {
-                tx += f[j][s] * v[s][k].x;
-                ty += f[j][s] * v[s][k].y;
-            }
-            o[j][k] = make_float2(tx, ty);
-            ss[j] += tx * tx + ty * ty;
-        }
     }
 #pragma unroll
     for (int off = 16; off > 0; off >>= 1) {
@@ -672,7 +665,7 @@ __global__ void __launch_bounds__(512, 3) step_rows_bf16_vec2_kernel(const StepA
     bk::pdl_launch_dependents();
 }
 
-__global__ void __launch_bounds__(512, 3) step_rows_deferred_bf16_vec2_kernel(const void* __restrict__ h_base,
+__global__ void __launch_bounds__(512, 2) step_rows_deferred_bf16_vec2_kernel(const void* __restrict__ h_base,
                                                                               bool h_base_bf16,
                                                                               const uint16_t* __restrict__ update,
                                                                               const float* __restrict__ write,

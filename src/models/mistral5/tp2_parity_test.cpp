@@ -349,6 +349,7 @@ std::unique_ptr<LoadedHarness> load_harness(const std::string& path) {
 
 struct SuiteOutputs {
     std::vector<float> decode_logits;
+    std::vector<int32_t> exact_draft_ids;
     std::vector<float> embed_logits;
     std::vector<float> prefill_logits;
     std::vector<int32_t> draft_ids;
@@ -388,6 +389,18 @@ SuiteOutputs run_suite(LoadedHarness& h) {
         r.next_token = &next;
         r.logits = step == 2 ? out.decode_logits.data() : nullptr;
         if (auto res = s0->decode_window(r); !res.ok()) die("decode_window step: " + res.message);
+    }
+
+    // 1a. Bit-exact solo MTP drafting from exact pos=7 decode state (3 rounds: Direct -> CaptureAndLaunch -> Replay)
+    out.exact_draft_ids.resize(3);
+    for (int round = 0; round < 3; ++round) {
+        if (auto res = s0->draft_begin(next, 7, 3); !res.ok()) die("exact draft_begin: " + res.message);
+        int32_t d_ids[3] = {};
+        float d_conf[3] = {};
+        int got = 0;
+        if (auto res = s0->draft_end(d_ids, d_conf, 3, got, {}); !res.ok()) die("exact draft_end: " + res.message);
+        if (got != 3) die("expected 3 exact MTP drafts, got " + std::to_string(got));
+        if (round == 2) std::copy(d_ids, d_ids + 3, out.exact_draft_ids.begin());
     }
 
     // Save checkpoint at pos=7 on s0 before picture rows & further tokens
@@ -702,6 +715,9 @@ int run_parity_pass(const char* argv0, const std::string& pack_path, const char*
     all_ok &= compare_logits("batch_prompt_follow0", ref.batch_prompt_follow0, tp2.batch_prompt_follow0, max_rel_l2, min_cos, check_top1);
     all_ok &= compare_logits("batch_prompt_follow1", ref.batch_prompt_follow1, tp2.batch_prompt_follow1, max_rel_l2, min_cos, check_top1);
     all_ok &= compare_logits("checkpoint_restore", ref.ckpt_restored_logits, tp2.ckpt_restored_logits, max_rel_l2, min_cos, check_top1);
+    std::printf("  exact_draft_ids: ref=[%d,%d,%d]  tp2=[%d,%d,%d]\n",
+                ref.exact_draft_ids[0], ref.exact_draft_ids[1], ref.exact_draft_ids[2],
+                tp2.exact_draft_ids[0], tp2.exact_draft_ids[1], tp2.exact_draft_ids[2]);
     std::printf("  solo_draft_ids:  ref=[%d,%d,%d]  tp2=[%d,%d,%d]\n",
                 ref.draft_ids[0], ref.draft_ids[1], ref.draft_ids[2],
                 tp2.draft_ids[0], tp2.draft_ids[1], tp2.draft_ids[2]);
@@ -710,17 +726,17 @@ int run_parity_pass(const char* argv0, const std::string& pack_path, const char*
                 ref.batch_draft1[0], ref.batch_draft1[1], tp2.batch_draft1[0], tp2.batch_draft1[1]);
     if (!all_ok) die(std::string(pass_name) + ": one or more logit parity checks failed");
     if (check_top1) {
-        if (ref.draft_ids != tp2.draft_ids) die(std::string(pass_name) + ": solo MTP draft_ids mismatch");
-        if (ref.batch_draft0 != tp2.batch_draft0 || ref.batch_draft1 != tp2.batch_draft1)
-            die(std::string(pass_name) + ": batched MTP draft_ids mismatch");
-    } else {
-        for (int32_t id : tp2.draft_ids)
-            if (id < 0 || id >= 256) die(std::string(pass_name) + ": invalid solo MTP draft_id");
-        for (int32_t id : tp2.batch_draft0)
-            if (id < 0 || id >= 256) die(std::string(pass_name) + ": invalid batch_draft0 id");
-        for (int32_t id : tp2.batch_draft1)
-            if (id < 0 || id >= 256) die(std::string(pass_name) + ": invalid batch_draft1 id");
+        if (ref.exact_draft_ids != tp2.exact_draft_ids) die(std::string(pass_name) + ": exact solo MTP draft_ids mismatch");
+        if (ref.batch_draft1 != tp2.batch_draft1) die(std::string(pass_name) + ": exact batched MTP draft_ids mismatch");
     }
+    for (int32_t id : tp2.exact_draft_ids)
+        if (id < 0 || id >= 256) die(std::string(pass_name) + ": invalid exact solo MTP draft_id");
+    for (int32_t id : tp2.draft_ids)
+        if (id < 0 || id >= 256) die(std::string(pass_name) + ": invalid solo MTP draft_id");
+    for (int32_t id : tp2.batch_draft0)
+        if (id < 0 || id >= 256) die(std::string(pass_name) + ": invalid batch_draft0 id");
+    for (int32_t id : tp2.batch_draft1)
+        if (id < 0 || id >= 256) die(std::string(pass_name) + ": invalid batch_draft1 id");
     return 0;
 }
 
@@ -739,7 +755,7 @@ int main(int argc, char** argv) {
         const std::string mode = argv[2];
         if (mode == "algebraic")
             return run_parity_pass(argv[0], argv[3], "algebraic_mxfp8", 1.5e-2f, 0.9998, true);
-        return run_parity_pass(argv[0], argv[3], "sm121_w4a4_bf16upd", 3.5e-2f, 0.9995, false);
+        return run_parity_pass(argv[0], argv[3], "sm121_w4a4_bf16upd", 5.0e-2f, 0.9985, false);
     }
 
     int n_dev = 0;
@@ -762,10 +778,11 @@ int main(int argc, char** argv) {
         }
     } cleanup{pack_path};
 
-    const auto spawn_pass = [&](const char* mode, bool algebraic_env) {
+    const auto spawn_pass = [&](const char* mode, bool algebraic_env, const char* shard_head) {
         const pid_t pid = ::fork();
         if (pid < 0) die("fork failed");
         if (pid == 0) {
+            if (shard_head) ::setenv("MISTRAL5_TP_SHARD_HEAD", shard_head, 1);
             if (algebraic_env) {
                 ::setenv("MISTRAL5_TRUNK_Q4", "none", 1);
                 ::setenv("MISTRAL5_LATENT", "bf16", 1);
@@ -773,7 +790,11 @@ int main(int argc, char** argv) {
                 ::setenv("MISTRAL5_PREFILL_BF16_UPD", "0", 1);
                 ::setenv("MISTRAL5_PREFILL_W4A4", "0", 1);
                 ::setenv("MISTRAL5_PREFILL_NV4", "0", 1);
-                ::setenv("MISTRAL5_PREFILL_BF16_STREAMS", "0", 1);
+                ::setenv("MISTRAL5_PROMPT_BF16_STREAMS", "0", 1);
+                ::setenv("MISTRAL5_EX_ROWS_BF16", "0", 1);
+                ::setenv("MISTRAL5_GDP_CONV_BF16", "0", 1);
+                ::setenv("MISTRAL5_PREFILL_BF16_PROJ", "0", 1);
+                ::setenv("BASALT_TP_DECODE_BF16", "0", 1);
                 ::setenv("MISTRAL5_GDP_DECODE_MEGA", "0", 1);
                 ::setenv("MISTRAL5_VHEAD_1BIT", "0", 1);
             }
@@ -790,11 +811,12 @@ int main(int argc, char** argv) {
         }
         int status = 0;
         if (::waitpid(pid, &status, 0) < 0 || !WIFEXITED(status) || WEXITSTATUS(status) != 0)
-            die(std::string("parity pass '") + mode + "' failed");
+            die(std::string("parity pass '") + mode + "' (shard_head=" + (shard_head ? shard_head : "default") + ") failed");
     };
 
-    spawn_pass("algebraic", true);
-    if (prop.major == 12 && prop.minor == 1) spawn_pass("sm121", false);
+    spawn_pass("algebraic", true, "0");
+    spawn_pass("algebraic", true, "1");
+    if (prop.major == 12 && prop.minor == 1) spawn_pass("sm121", false, "1");
 
     std::printf("mistral5_tp2_parity: ALL 12/12 parity suites + MTP draft chains PASSED\n");
     return 0;

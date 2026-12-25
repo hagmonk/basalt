@@ -209,7 +209,7 @@ void test_zeroskip_a37_nff(cudaStream_t st) {
     // In-place repack of down weights
     m5::repack_mx4_down(d_tab, N_EXP, Lg.down_off, st, NFF);
 
-    const int max_rows = 8, max_pairs = max_rows * K_TOP;
+    const int max_rows = 16, max_pairs = max_rows * K_TOP;
     float *d_x = nullptr, *d_out_ref = nullptr, *d_out_a37 = nullptr;
     void *d_xq = nullptr, *d_scr = nullptr;
     int32_t *d_ids = nullptr, *d_start = nullptr, *d_ng = nullptr, *d_dst = nullptr, *d_tok = nullptr, *d_cnt = nullptr;
@@ -237,7 +237,7 @@ void test_zeroskip_a37_nff(cudaStream_t st) {
     for (float& v : hx) v = act_dist(rng);
     ck(cudaMemcpy(d_x, hx.data(), hx.size() * 4, cudaMemcpyHostToDevice), "h2d x");
 
-    for (int rows : {1, 4, 8}) {
+    for (int rows : {1, 4, 8, 16}) {
         const int pairs = rows * K_TOP;
         std::vector<int32_t> h_ids(pairs);
         for (int r = 0; r < rows; ++r)
@@ -251,7 +251,7 @@ void test_zeroskip_a37_nff(cudaStream_t st) {
 
         bk::native_expert_grouped_gu_only(Lg, d_ptr, d_start, d_ng, d_tok, cap_g, pairs, d_xq, d_scr, st);
         m5::zeroskip_relu2_down(d_wtab ? d_wptr : d_wptr, d_start, d_ng, d_dst, cap_g, pairs, 16.0f, d_scr, d_act_ids, d_cnt, d_out_ref, st, NFF);
-        m5::zeroskip_a37_moe(d_ptr, d_wptr, d_start, d_ng, d_dst, d_tok, pairs, d_xq, d_scr, d_act_ids, d_cnt, d_out_a37, st, NFF);
+        m5::zeroskip_a37_moe(d_ptr, d_wptr, d_start, d_ng, d_dst, d_tok, pairs, d_xq, d_scr, d_act_ids, d_cnt, d_out_a37, st, false, NFF);
         ck(cudaStreamSynchronize(st), "sync a37");
 
         std::vector<float> href(size_t(pairs) * LT), ha37(size_t(pairs) * LT);
