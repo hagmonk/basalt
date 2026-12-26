@@ -2,6 +2,7 @@
 // (every cache's of a position side by side in one range) backed as the conversation grows, its state (one fixed region)
 // with its first position; and the conversation's running state and cells for checkpoints and swap preemption.
 #include "models/mistral5/experts.hpp"
+#include "models/mistral5/prompt.hpp"
 #include "models/mistral5/session_internal.hpp"
 
 #include "basalt/core/conversation_cache.hpp"
@@ -238,6 +239,14 @@ bool Session::ensure(int64_t positions, bool& refused, std::string& err) {
             return false;
         }
         if (!prompt_end(err) || cudaStreamSynchronize(stream_) != cudaSuccess) return false;
+        m_.prompt().release_cached();
+        if (m_.tp_leader()) {
+            TpHeader ph{};
+            ph.op = (uint8_t) TpOp::PromptEnd;
+            ph.flags = 1;
+            ph.slot = (uint16_t) slot_id_;
+            if (!m_.tp_send(ph, nullptr, 0, false, &err)) return false;
+        }
         if (attempt == 0) {
             tier->shrink();
         } else if (attempt == 1 && tier->partial_lend() && tier->lend(pk_.growth(positions) + prompt_room)) {
@@ -372,40 +381,40 @@ model::Result Session::running_restored(int64_t pos, const uint8_t* head) {
     return {};
 }
 
-model::Result Session::save_cells(std::vector<core::ConversationKv>& kv, int64_t positions) {
-    if (positions < 0 || positions > backed_) return {model::Status::Error, "mistral5: positions that were never run"};
-    if (cudaStreamSynchronize(stream_) != cudaSuccess) return {model::Status::Error, "mistral5: the session stream failed"};
-    kv.clear();
-    core::ConversationKv k;
-    k.format = kCellFormat;
-    k.page_size = 1;
-    k.cells = positions;
-    k.head_dim = cs_;
-    k.k.resize_for_overwrite((size_t) positions * (size_t) cs_);
+bool Session::tp_save_cells_local(int64_t positions, core::ConversationBuffer& out, std::string& err) {
+    if (positions < 0 || positions > backed_) {
+        err = "positions that were never run";
+        return false;
+    }
+    if (cudaStreamSynchronize(stream_) != cudaSuccess) {
+        err = "the session stream failed";
+        return false;
+    }
+    out.resize_for_overwrite((size_t) positions * (size_t) cs_);
     CellTransferPool& bounce = cell_transfer_pool();
     if (has_uma_host_pt()) {
         std::lock_guard<std::mutex> lk(bounce.mu);
-        // Advise THP and CPU-prefault all segments BEFORE launching GPU ATS copies so madvise() never
-        // takes mmap_lock / fires MMU notifiers while uma_copy_bytes is executing on the GPU.
-        k.k.visit(0, k.k.size(), [&](uint8_t* p, size_t n, size_t) {
+        out.visit(0, out.size(), [&](uint8_t* p, size_t n, size_t) {
             advise_hugepage(p, n);
             bounce.prefault(p, n);
             return true;
         });
-        if (!k.k.visit(0, k.k.size(), [&](uint8_t* p, size_t n, size_t at) {
+        if (!out.visit(0, out.size(), [&](uint8_t* p, size_t n, size_t at) {
                 uma_copy_bytes(p, cells_ + at, n, stream_);
                 return true;
-            }))
-            return {model::Status::Error, "mistral5: reading the cells back failed"};
-        if (cudaStreamSynchronize(stream_) != cudaSuccess)
-            return {model::Status::Error, "mistral5: reading the cells back failed"};
-        kv.push_back(std::move(k));
-        return {};
+            })) {
+            err = "reading the cells back failed";
+            return false;
+        }
+        if (cudaStreamSynchronize(stream_) != cudaSuccess) {
+            err = "reading the cells back failed";
+            return false;
+        }
+        return true;
     }
-    // Non-UMA fallback: double-buffered 16 MiB pinned bounce + THP + multi-threaded memcpy.
     std::lock_guard<std::mutex> lk(bounce.mu);
     const bool use_bounce = bounce.init_bounce();
-    if (!k.k.visit(0, k.k.size(), [&](uint8_t* p, size_t n, size_t at) {
+    if (!out.visit(0, out.size(), [&](uint8_t* p, size_t n, size_t at) {
             advise_hugepage(p, n);
             if (!use_bounce) return core::device_copy(p, cells_ + at, n, cudaMemcpyDeviceToHost) == cudaSuccess;
             size_t off = 0;
@@ -427,8 +436,98 @@ model::Result Session::save_cells(std::vector<core::ConversationKv>& kv, int64_t
                 cur = 1 - cur;
             }
             return true;
-        }))
-        return {model::Status::Error, "mistral5: reading the cells back failed"};
+        })) {
+        err = "reading the cells back failed";
+        return false;
+    }
+    return true;
+}
+
+bool Session::tp_restore_cells_local(int64_t positions, const core::ConversationBuffer& in, std::string& err) {
+    if (positions < 0 || positions > m_.context() || in.size() < (size_t) positions * (size_t) cs_) {
+        err = "invalid local restore_cells range";
+        return false;
+    }
+    if (model::Result r = ensured(std::max<int64_t>(positions, 1)); !r.ok()) {
+        err = r.message;
+        return false;
+    }
+    if (cudaStreamSynchronize(stream_) != cudaSuccess) {
+        err = "the session stream failed";
+        return false;
+    }
+    const size_t total_b = (size_t) positions * (size_t) cs_;
+    if (has_uma_host_pt()) {
+        if (!in.visit(0, total_b, [&](const uint8_t* p, size_t n, size_t at) {
+                uma_copy_bytes(cells_ + at, p, n, stream_);
+                return true;
+            })) {
+            err = "writing the cells back failed";
+            return false;
+        }
+        if (cudaStreamSynchronize(stream_) != cudaSuccess) {
+            err = "writing the cells back failed";
+            return false;
+        }
+        return true;
+    }
+    CellTransferPool& bounce = cell_transfer_pool();
+    std::lock_guard<std::mutex> lk(bounce.mu);
+    const bool use_bounce = bounce.init_bounce();
+    if (!in.visit(0, total_b, [&](const uint8_t* p, size_t n, size_t at) {
+            if (!use_bounce) return core::device_copy(cells_ + at, p, n, cudaMemcpyHostToDevice) == cudaSuccess;
+            size_t off = 0;
+            int cur = 0;
+            while (off < n) {
+                const size_t len = std::min(n - off, CellTransferPool::kChunk);
+                bounce.copy(bounce.buf[cur], p + off, len);
+                if (off > 0 && cudaStreamSynchronize(stream_) != cudaSuccess) return false;
+                if (cudaMemcpyAsync(cells_ + at + off, bounce.buf[cur], len, cudaMemcpyHostToDevice, stream_) != cudaSuccess)
+                    return false;
+                off += len;
+                cur = 1 - cur;
+            }
+            return cudaStreamSynchronize(stream_) == cudaSuccess;
+        })) {
+        err = "writing the cells back failed";
+        return false;
+    }
+    return true;
+}
+
+model::Result Session::save_cells(std::vector<core::ConversationKv>& kv, int64_t positions) {
+    if (positions < 0 || positions > backed_) return {model::Status::Error, "mistral5: positions that were never run"};
+    kv.clear();
+    core::ConversationKv k;
+    k.format = kCellFormat;
+    k.page_size = 1;
+    k.cells = positions;
+    k.head_dim = cs_;
+    uint64_t cell_id = 0;
+    bool sent_tp = false;
+    std::string err;
+    if (m_.tp_leader() && positions > 0) {
+        cell_id = m_.next_tp_ckpt_id();
+        TpHeader h{};
+        h.op = (uint8_t) TpOp::SaveCells;
+        h.slot = (uint16_t) slot_id_;
+        h.pos = positions;
+        h.key = cell_id;
+        if (!m_.tp_comm().send_raw(&h, sizeof(h), err))
+            return {model::Status::Error, "mistral5 tp save_cells header: " + err};
+        sent_tp = true;
+    }
+    const bool local_ok = tp_save_cells_local(positions, k.k, err);
+    if (sent_tp) {
+        uint8_t ack = 0;
+        std::string rerr;
+        if (!m_.tp_comm().recv_raw(&ack, 1, rerr))
+            return {model::Status::Error, "mistral5 tp save_cells ack: " + rerr};
+        if (ack == 1) k.idx_dim = (int64_t) cell_id;
+        else if (ack == 2) k.idx_dim = 0;   // worker skipped caching (budget); raw fallback remains valid
+        else return {model::Status::Error, "mistral5 tp save_cells: worker failed"};
+    }
+    if (!local_ok) return {model::Status::Error, "mistral5: " + err};
     kv.push_back(std::move(k));
     return {};
 }
@@ -438,45 +537,42 @@ model::Result Session::restore_cells(const std::vector<core::ConversationKv>& kv
     if (kv.size() != 1 || kv[0].format != kCellFormat || kv[0].cells != positions || kv[0].head_dim != cs_ ||
         kv[0].k.size() < (size_t) positions * (size_t) cs_)
         return {model::Status::Error, "mistral5: a parked conversation has other cells"};
-    if (model::Result r = ensured(std::max<int64_t>(positions, 1)); !r.ok()) return r;
-    if (cudaStreamSynchronize(stream_) != cudaSuccess) return {model::Status::Error, "mistral5: the session stream failed"};
-    if (has_uma_host_pt()) {
-        if (!kv[0].k.visit(0, (size_t) positions * (size_t) cs_, [&](const uint8_t* p, size_t n, size_t at) {
-                uma_copy_bytes(cells_ + at, p, n, stream_);
-                return true;
-            }))
-            return {model::Status::Error, "mistral5: writing the cells back failed"};
-        if (cudaStreamSynchronize(stream_) != cudaSuccess)
-            return {model::Status::Error, "mistral5: writing the cells back failed"};
-    } else {
-        CellTransferPool& bounce = cell_transfer_pool();
-        std::lock_guard<std::mutex> lk(bounce.mu);
-        const bool use_bounce = bounce.init_bounce();
-        if (!kv[0].k.visit(0, (size_t) positions * (size_t) cs_, [&](const uint8_t* p, size_t n, size_t at) {
-                if (!use_bounce) return core::device_copy(cells_ + at, p, n, cudaMemcpyHostToDevice) == cudaSuccess;
-                size_t off = 0;
-                int cur = 0;
-                while (off < n) {
-                    const size_t len = std::min(n - off, CellTransferPool::kChunk);
-                    bounce.copy(bounce.buf[cur], p + off, len);
-                    if (off > 0 && cudaStreamSynchronize(stream_) != cudaSuccess) return false;
-                    if (cudaMemcpyAsync(cells_ + at + off, bounce.buf[cur], len, cudaMemcpyHostToDevice, stream_) != cudaSuccess)
-                        return false;
-                    off += len;
-                    cur = 1 - cur;
-                }
-                return cudaStreamSynchronize(stream_) == cudaSuccess;
-            }))
-            return {model::Status::Error, "mistral5: writing the cells back failed"};
+    const uint64_t cell_id = (m_.tp_leader() && positions > 0 && kv[0].idx_dim > 0) ? (uint64_t) kv[0].idx_dim : 0;
+    bool sent_by_id = false;
+    std::string err;
+    if (cell_id > 0) {
+        TpHeader h{};
+        h.op = (uint8_t) TpOp::RestoreCells;
+        h.flags = 1;   // restore from worker's local cell LRU by cell_id (parallel with rank 0)
+        h.slot = (uint16_t) slot_id_;
+        h.pos = positions;
+        h.key = cell_id;
+        if (!m_.tp_comm().send_raw(&h, sizeof(h), err))
+            return {model::Status::Error, "mistral5 tp restore_cells id header: " + err};
+        sent_by_id = true;
     }
+    const bool local_ok = tp_restore_cells_local(positions, kv[0].k, err);
+    if (sent_by_id) {
+        uint8_t ack = 0;
+        std::string rerr;
+        if (!m_.tp_comm().recv_raw(&ack, 1, rerr))
+            return {model::Status::Error, "mistral5 tp restore_cells id ack: " + rerr};
+        if (ack == 1) {
+            if (!local_ok) return {model::Status::Error, "mistral5: " + err};
+            return {};
+        }
+        if (ack == 0) return {model::Status::Error, "mistral5 tp restore_cells: worker failed"};
+        // ack == 2: worker evicted cell_id; fall through to raw-bytes transfer below.
+    }
+    if (!local_ok) return {model::Status::Error, "mistral5: " + err};
     if (m_.tp_leader()) {
         const size_t total_b = (size_t) positions * (size_t) cs_;
         TpHeader h{};
         h.op = (uint8_t) TpOp::RestoreCells;
+        h.flags = 0;
         h.slot = (uint16_t) slot_id_;
         h.pos = positions;
         h.key = (uint64_t) total_b;
-        std::string err;
         if (!m_.tp_comm().send_raw(&h, sizeof(h), err))
             return {model::Status::Error, "mistral5 tp restore_cells header: " + err};
         bool ok = kv[0].k.visit(0, total_b, [&](const uint8_t* p, size_t n, size_t) {

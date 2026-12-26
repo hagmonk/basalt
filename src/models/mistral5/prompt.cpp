@@ -580,10 +580,11 @@ bool PromptPath::begin_exact(cudaStream_t st, int chunk_rows, int passes, std::s
 bool PromptPath::end(cudaStream_t st, std::string& err) {
     if (!began_) return true;
     began_ = false;
-    if (!staging_ && m_.experts()->all_on_card() && rows_ <= kGridRows) {
+    if (!staging_ && m_.experts()->all_on_card() && rows_ <= max_chunk()) {
+        const uint64_t keep_free = rows_ > kGridRows ? (10ull << 30) : (8ull << 30);
         size_t free_b = 0, total_b = 0;
         if (rows_ <= kMinChunk ||
-            (core::gpu_mem_info(&free_b, &total_b) == cudaSuccess && free_b >= 8ull * (1ull << 30))) {
+            (core::gpu_mem_info(&free_b, &total_b) == cudaSuccess && free_b >= keep_free)) {
             cached_small_ = true;
             return true;
         }
@@ -595,8 +596,17 @@ bool PromptPath::end(cudaStream_t st, std::string& err) {
     return restore_tier(st, err);
 }
 
+void PromptPath::release_cached() {
+    if (!began_ && cached_small_) {
+        if (copy_) cudaStreamSynchronize(copy_);
+        if (aux_) cudaStreamSynchronize(aux_);
+        cached_small_ = false;
+        free_all();
+    }
+}
+
 uint64_t PromptPath::held_bytes() const {
-    if (!began_) return 0;
+    if (!began_ && !cached_small_) return 0;
     return work_bytes(rows_) + (staging_ ? 2 * (uint64_t) stage_n_ * m_.stage_slot() + 4096 : 0);
 }
 

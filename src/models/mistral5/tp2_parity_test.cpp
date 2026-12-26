@@ -357,9 +357,11 @@ struct SuiteOutputs {
     std::vector<float> settle_partial_logits;
     std::vector<int32_t> batch_draft0, batch_draft1;
     std::vector<float> batch_logits0, batch_logits1;
+    std::vector<float> batch_lru_logits0, batch_lru_logits1;
     std::vector<float> batch_prompt_logits0, batch_prompt_logits1;
     std::vector<float> batch_prompt_follow0, batch_prompt_follow1;
     std::vector<float> ckpt_restored_logits;
+    std::vector<float> ckpt_fallback_logits;
 };
 
 SuiteOutputs run_suite(LoadedHarness& h) {
@@ -445,10 +447,12 @@ SuiteOutputs run_suite(LoadedHarness& h) {
         if (auto res = s0->decode_window(r); !res.ok()) die("decode after embeds: " + res.message);
     }
 
-    // 5. Restore checkpoint at pos=7 on s0 and decode token 42 -> verify restored logits match TP=1
-    {
+    // 5. Restore checkpoint at pos=7 on s0:
+    //    (a) via TP=2 local WorkerCellLru cache hit (idx_dim > 0), then
+    //    (b) with idx_dim cleared to 0 to exercise the raw-bytes TCP fallback path.
+    auto restore_and_decode = [&](const std::vector<basalt::core::ConversationKv>& kv_in, std::vector<float>& logits_out) {
         s0->kv_trim(0);
-        if (auto res = s0->restore_cells(ckpt_kv, 7); !res.ok()) die("restore_cells: " + res.message);
+        if (auto res = s0->restore_cells(kv_in, 7); !res.ok()) die("restore_cells: " + res.message);
         basalt::core::RunningState st;
         if (auto res = s0->running_state(7, false, st); !res.ok()) die("running_state restore: " + res.message);
         std::vector<uint8_t> head(st.head.size());
@@ -466,14 +470,20 @@ SuiteOutputs run_suite(LoadedHarness& h) {
             die("running_restored: " + res.message);
 
         const int32_t tok = 42;
-        out.ckpt_restored_logits.resize(V);
+        logits_out.resize(V);
         basalt::model::DecodeRequest r{};
         r.tokens = &tok;
         r.n_tokens = 1;
         r.pos = 7;
         r.next_token = &next;
-        r.logits = out.ckpt_restored_logits.data();
+        r.logits = logits_out.data();
         if (auto res = s0->decode_window(r); !res.ok()) die("decode after restore: " + res.message);
+    };
+    restore_and_decode(ckpt_kv, out.ckpt_restored_logits);
+    {
+        std::vector<basalt::core::ConversationKv> raw_kv = ckpt_kv;
+        raw_kv[0].idx_dim = 0;   // force raw-bytes fallback even when TP=2 worker cached cell_id
+        restore_and_decode(raw_kv, out.ckpt_fallback_logits);
     }
 
     // 2. Long chunked PromptPath prefill (600 tokens > 2*kRows -> PromptPath + tail window) on fresh conversation
@@ -584,6 +594,36 @@ SuiteOutputs run_suite(LoadedHarness& h) {
         breqs[1].row_tokens = rt1;
         breqs[1].logits = out.batch_logits1.data();
         if (auto res = s0->decode_batch(peers, breqs, 2); !res.ok()) die("decode_batch: " + res.message);
+
+        // 4b. Exercise mixed & repeating batch shapes (forcing LRU eviction + gid reuse under MISTRAL5_TP_BATCH_GRAPHS=2):
+        //     shapes: (2,2) x3 -> (1,1) x3 -> (2,1) x3 -> (2,2) x3 (re-capturing evicted gid)
+        int64_t p0 = 614, p1_pos = 7;
+        const std::pair<int, int> shapes[] = {{2, 2}, {1, 1}, {2, 1}, {2, 2}};
+        out.batch_lru_logits0.resize(V);
+        out.batch_lru_logits1.resize(V);
+        for (size_t si = 0; si < 4; ++si) {
+            const int r0n = shapes[si].first, r1n = shapes[si].second;
+            for (int rep = 0; rep < 3; ++rep) {
+                int32_t t0[2] = {(int32_t) ((p0 + rep * 3 + 1) % V), (int32_t) ((p0 + rep * 3 + 2) % V)};
+                int32_t t1[2] = {(int32_t) ((p1_pos + rep * 5 + 3) % V), (int32_t) ((p1_pos + rep * 5 + 4) % V)};
+                int32_t o0[2] = {}, o1[2] = {};
+                const bool last = (si == 3 && rep == 2);
+                basalt::model::DecodeRequest lreqs[2]{};
+                lreqs[0].tokens = t0;
+                lreqs[0].n_tokens = r0n;
+                lreqs[0].pos = p0;
+                lreqs[0].row_tokens = o0;
+                lreqs[0].logits = last ? out.batch_lru_logits0.data() : nullptr;
+                lreqs[1].tokens = t1;
+                lreqs[1].n_tokens = r1n;
+                lreqs[1].pos = p1_pos;
+                lreqs[1].row_tokens = o1;
+                lreqs[1].logits = last ? out.batch_lru_logits1.data() : nullptr;
+                if (auto res = s0->decode_batch(peers, lreqs, 2); !res.ok()) die("decode_batch lru: " + res.message);
+                p0 += r0n;
+                p1_pos += r1n;
+            }
+        }
     }
 
     // 6. Batched short prompts (> batch_rows() -> PromptPath batch_prompt_ + TpOp::BatchPrompt + bf16_upd) followed by
@@ -711,11 +751,14 @@ int run_parity_pass(const char* argv0, const std::string& pack_path, const char*
     all_ok &= compare_logits("partial_settle_2of4", ref.settle_partial_logits, tp2.settle_partial_logits, max_rel_l2, min_cos, check_top1);
     all_ok &= compare_logits("batch_decode_slot0", ref.batch_logits0, tp2.batch_logits0, max_rel_l2, min_cos, check_top1);
     all_ok &= compare_logits("batch_decode_slot1", ref.batch_logits1, tp2.batch_logits1, max_rel_l2, min_cos, check_top1);
+    all_ok &= compare_logits("batch_lru_slot0", ref.batch_lru_logits0, tp2.batch_lru_logits0, max_rel_l2, min_cos, check_top1);
+    all_ok &= compare_logits("batch_lru_slot1", ref.batch_lru_logits1, tp2.batch_lru_logits1, max_rel_l2, min_cos, check_top1);
     all_ok &= compare_logits("batch_prompt_slot0", ref.batch_prompt_logits0, tp2.batch_prompt_logits0, max_rel_l2, min_cos, check_top1);
     all_ok &= compare_logits("batch_prompt_slot1", ref.batch_prompt_logits1, tp2.batch_prompt_logits1, max_rel_l2, min_cos, check_top1);
     all_ok &= compare_logits("batch_prompt_follow0", ref.batch_prompt_follow0, tp2.batch_prompt_follow0, max_rel_l2, min_cos, check_top1);
     all_ok &= compare_logits("batch_prompt_follow1", ref.batch_prompt_follow1, tp2.batch_prompt_follow1, max_rel_l2, min_cos, check_top1);
     all_ok &= compare_logits("checkpoint_restore", ref.ckpt_restored_logits, tp2.ckpt_restored_logits, max_rel_l2, min_cos, check_top1);
+    all_ok &= compare_logits("checkpoint_fallback", ref.ckpt_fallback_logits, tp2.ckpt_fallback_logits, max_rel_l2, min_cos, check_top1);
     std::printf("  exact_draft_ids: ref=[%d,%d,%d]  tp2=[%d,%d,%d]\n",
                 ref.exact_draft_ids[0], ref.exact_draft_ids[1], ref.exact_draft_ids[2],
                 tp2.exact_draft_ids[0], tp2.exact_draft_ids[1], tp2.exact_draft_ids[2]);
@@ -783,6 +826,7 @@ int main(int argc, char** argv) {
         const pid_t pid = ::fork();
         if (pid < 0) die("fork failed");
         if (pid == 0) {
+            ::setenv("MISTRAL5_TP_BATCH_GRAPHS", "2", 1);
             if (shard_head) ::setenv("MISTRAL5_TP_SHARD_HEAD", shard_head, 1);
             if (algebraic_env) {
                 ::setenv("MISTRAL5_TRUNK_Q4", "none", 1);
@@ -820,6 +864,6 @@ int main(int argc, char** argv) {
     spawn_pass("algebraic", true, "1");
     if (prop.major == 12 && prop.minor == 1) spawn_pass("sm121", false, "1");
 
-    std::printf("mistral5_tp2_parity: ALL 12/12 parity suites + MTP draft chains PASSED\n");
+    std::printf("mistral5_tp2_parity: ALL 15/15 parity suites + MTP draft chains PASSED\n");
     return 0;
 }
