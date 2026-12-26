@@ -85,7 +85,7 @@ int main() {
     using namespace basalt::models::mistral5;
     check(sizeof(TpHeader) == 24, "TpHeader is 24 bytes");
     check(sizeof(TpBatchSeg) == 32, "TpBatchSeg is 32 bytes");
-    check(sizeof(TpModelVerify) == 32, "TpModelVerify is 32 bytes");
+    check(sizeof(TpModelVerify) == 40, "TpModelVerify is 40 bytes");
     {
         const uint8_t flags = (uint8_t) (((uint8_t) TpGraphMode::Replay & 0x03u) | 0x04u | 0x08u);
         check(static_cast<TpGraphMode>(flags & 0x03u) == TpGraphMode::Replay, "gmode bitpack");
