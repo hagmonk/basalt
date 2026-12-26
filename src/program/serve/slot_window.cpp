@@ -411,7 +411,7 @@ bool Runtime::slot_window_end(int b, SlotWin& w) {
         }
         gap_work_ms += std::chrono::duration<double, std::milli>(Clock::now() - draft0).count();
         // a lone slot as the solo loop: confident drafts that re-enter text the conversation holds go on from it (prompt lookup)
-        if (lone_round && sl.sfx && sl.n_dr >= 4 && sl.n_dr < max_n) {
+        if (lone_round && sl.sfx && sl.n_dr >= s.min_lookup_extend_drafts() && sl.n_dr < max_n) {
             double joint = 1.0;
             for (int i = 0; i < sl.n_dr; ++i) joint *= (double) sl.dprob[i];
             if (joint >= 0.60) {

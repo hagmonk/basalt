@@ -727,5 +727,87 @@ class LiveRate(unittest.TestCase):
         self.assertAlmostEqual(Service._rate_of(s, list(rate)), 150, delta=10)
 
 
+class NvmlPcieMemoization(unittest.TestCase):
+    def test_uma_skips_unsupported_nvml_queries_after_first_probe(self):
+        calls = {"tput": 0, "mem_v2": 0, "mem": 0, "plim": 0, "mclk": 0, "smclk": 0}
+
+        class FakeUmaLib:
+            def nvmlDeviceGetCurrPcieLinkGeneration(self, dev, ref):
+                ref._obj.value = 1
+                return 0
+
+            def nvmlDeviceGetCurrPcieLinkWidth(self, dev, ref):
+                ref._obj.value = 1
+                return 0
+
+            def nvmlDeviceGetPcieThroughput(self, dev, counter, ref):
+                calls["tput"] += 1
+                return 3  # NVML_ERROR_NOT_SUPPORTED
+
+            def nvmlDeviceGetMemoryInfo_v2(self, dev, ref):
+                calls["mem_v2"] += 1
+                return 3
+
+            def nvmlDeviceGetMemoryInfo(self, dev, ref):
+                calls["mem"] += 1
+                return 3
+
+            def nvmlDeviceGetEnforcedPowerLimit(self, dev, ref):
+                calls["plim"] += 1
+                return 3
+
+            def nvmlDeviceGetClockInfo(self, dev, kind, ref):
+                if kind.value == 2:
+                    calls["mclk"] += 1
+                    return 3
+                calls["smclk"] += 1
+                ref._obj.value = 2405
+                return 0
+
+        nv = telemetry._Nvml.__new__(telemetry._Nvml)
+        nv.lib, nv.dev = FakeUmaLib(), ctypes.c_void_p(1)
+        r1 = nv.read()
+        self.assertIsNone(r1["pcie_rx_mb"])
+        self.assertIsNone(r1["pcie_tx_mb"])
+        self.assertIsNone(r1["power_limit"])
+        self.assertIsNone(r1["mem_clock"])
+        self.assertNotIn("mem_used", r1)
+        self.assertEqual(r1["sm_clock"], 2405)
+        self.assertEqual((calls["tput"], calls["mem_v2"], calls["mem"], calls["plim"], calls["mclk"], calls["smclk"]),
+                         (2, 1, 1, 1, 1, 1))
+        r2 = nv.read()
+        self.assertIsNone(r2["pcie_rx_mb"])
+        self.assertIsNone(r2["pcie_tx_mb"])
+        self.assertEqual(r2["sm_clock"], 2405)
+        # Every NVML_ERROR_NOT_SUPPORTED call is memoized; supported SM clock keeps polling
+        self.assertEqual((calls["tput"], calls["mem_v2"], calls["mem"], calls["plim"], calls["mclk"], calls["smclk"]),
+                         (2, 1, 1, 1, 1, 2))
+
+    def test_discrete_gpu_keeps_polling_pcie_throughput(self):
+        calls = {"tput": 0}
+
+        class FakeDiscreteLib:
+            def nvmlDeviceGetCurrPcieLinkGeneration(self, dev, ref):
+                ref._obj.value = 5
+                return 0
+
+            def nvmlDeviceGetCurrPcieLinkWidth(self, dev, ref):
+                ref._obj.value = 16
+                return 0
+
+            def nvmlDeviceGetPcieThroughput(self, dev, counter, ref):
+                calls["tput"] += 1
+                ref._obj.value = 2048
+                return 0
+
+        nv = telemetry._Nvml.__new__(telemetry._Nvml)
+        nv.lib, nv.dev = FakeDiscreteLib(), ctypes.c_void_p(1)
+        r1 = nv.read()
+        r2 = nv.read()
+        self.assertEqual(r1["pcie_rx_mb"], 2.0)
+        self.assertEqual(r2["pcie_tx_mb"], 2.0)
+        self.assertEqual(calls["tput"], 4)
+
+
 if __name__ == "__main__":
     unittest.main()

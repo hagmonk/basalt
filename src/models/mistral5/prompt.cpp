@@ -445,13 +445,146 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
     return true;
 }
 
+bool PromptPath::begin_exact(cudaStream_t st, int chunk_rows, int passes, std::string& err) {
+    if (chunk_rows < 1 || passes < 1) {
+        err = "invalid TP prompt geometry";
+        return false;
+    }
+    if (began_ && rows_ == chunk_rows && (int) pass_streams_.size() >= passes) return true;
+    if (cached_small_ && !began_ && rows_ == chunk_rows && (int) pass_streams_.size() >= passes && !staging_ &&
+        m_.experts()->all_on_card()) {
+        began_ = true;
+        return true;
+    }
+    if (began_ && !end(st, err)) return false;
+    if (cached_small_) {
+        cached_small_ = false;
+        free_all();
+    }
+    rows_ = chunk_rows;
+    const Geometry& g = m_.geo();
+    core::ExpertTier* tier = m_.tier();
+    const int NE = g.n_expert, NL = g.n_moe;
+    const uint64_t slot = m_.stage_slot();
+    if (cudaStreamSynchronize(st) != cudaSuccess || !m_.experts()->prompt_begin(st, err) ||
+        cudaStreamSynchronize(st) != cudaSuccess) {
+        if (err.empty()) err = "the session stream failed";
+        return false;
+    }
+    tier->settle();
+    const auto most_off = [&] {
+        int most = 0;
+        for (int l = 0; l < NL; ++l) {
+            int n = 0;
+            for (int e = 0; e < NE; ++e) n += tier->locate(l, e).dev == nullptr;
+            most = std::max(most, n);
+        }
+        return most;
+    };
+    const uint64_t own = work_bytes(rows_) + kMargin;
+    int most = most_off();
+    const uint64_t extra = passes > 1 ? (uint64_t) (passes - 1) * rows_ * pass_row_bytes(g) : 0;
+    for (int round = 0;; ++round) {
+        const uint64_t need = own + extra + 2 * (uint64_t) most * slot;
+        size_t free_b = 0, total_b = 0;
+        if (core::gpu_mem_info(&free_b, &total_b) != cudaSuccess) {
+            err = "cannot query free memory for the TP worker prompt path";
+            return false;
+        }
+        const uint64_t avail = free_b > tier->free_floor() ? free_b - tier->free_floor() : 0;
+        if (avail >= need) break;
+        if (round < 8 && tier->partial_lend() && tier->lend(need)) {
+            tier->settle();
+            most = most_off();
+            continue;
+        }
+        if (round == 8 && !tier->frozen()) {
+            tier->lend_all();
+            tier->settle();
+            most = most_off();
+            continue;
+        }
+        err = "TP worker has insufficient VRAM for rank 0 prompt chunk (" + std::to_string(rows_) + "x" +
+              std::to_string(passes) + ")";
+        return false;
+    }
+    if (!m_.experts()->prompt_begin(st, err) || cudaStreamSynchronize(st) != cudaSuccess) return false;
+    cudaError_t status = alloc_all();
+    stage_n_ = most;
+    if (status == cudaSuccess && most > 0) {
+        const size_t bytes = 2 * (size_t) most * slot + 4096;
+        status = cudaMalloc((void**) &staging_, bytes);
+        if (status == cudaSuccess) status = cudaMemsetAsync(staging_, 0, bytes, copy_);
+    }
+    if (status != cudaSuccess) {
+        cudaGetLastError();
+        free_all();
+        err = std::string("TP worker cannot prepare prompt buffers: ") + cudaGetErrorString(status);
+        return false;
+    }
+    pass_streams_.assign(1, w_->streams);
+    pass_io_.assign(1, w_->io);
+    for (int s = 1; s < passes; ++s) {
+        bool ok = true;
+        float* sb = (float*) core::device_take(bufs_, (size_t) rows_ * kStreams * g.n_embd * 4, ok);
+        int32_t* io = ok ? (int32_t*) core::device_take(bufs_, (size_t) 2 * rows_ * 4, ok) : nullptr;
+        if (!ok) {
+            cudaGetLastError();
+            free_all();
+            err = "TP worker cannot allocate prompt pass buffers";
+            return false;
+        }
+        pass_streams_.push_back(sb);
+        pass_io_.push_back(io);
+    }
+    bk::NativeExpertLayout L = bk::native_expert_layout(kTypeMxfp4, kTypeMxfp4, g.n_latent, g.n_ff_exp);
+    bk::native_expert_gateless(L, g.clamp);
+    eb_.neuron_major = m_.experts()->zeroskip_mode() == 3;
+    eb_.up_neuron_major = m_.experts()->up_neuron_major();
+    ram_.assign((size_t) NL, {});
+    std::vector<const void*> up((size_t) NL * NE), dn((size_t) NL * NE);
+    for (int l = 0; l < NL; ++l) {
+        int k = 0, nb = 0;
+        for (int e = 0; e < NE; ++e) {
+            const core::ExpertTier::Source src = tier->locate(l, e);
+            const uint8_t* dev = src.dev;
+            if (!dev) {
+                dev = staging_ + ((size_t) (l & 1) * stage_n_ + k) * slot;
+                Staged x{k++, tier->host_blob(l, e), m_.pack().experts[(size_t) l].blob_bytes};
+                x.batch = x.host && tier->pinned_blob(l, e) != nullptr;
+                if (!x.host) {
+                    if (!src.peer || nb >= bounce_.n) {
+                        free_all();
+                        err = "expert " + std::to_string(e) + " of layer " + std::to_string(l) + " has no place to copy from";
+                        return false;
+                    }
+                    x.peer = src.peer, x.card = tier->peer_card_index(l), x.bk = nb++;
+                }
+                ram_[(size_t) l].push_back(x);
+            }
+            up[(size_t) l * NE + e] = dev;
+            dn[(size_t) l * NE + e] = dev + L.down_off;
+        }
+    }
+    cudaMemcpyAsync((void*) up_ptrs_, up.data(), up.size() * sizeof(void*), cudaMemcpyHostToDevice, st);
+    cudaMemcpyAsync((void*) dn_ptrs_, dn.data(), dn.size() * sizeof(void*), cudaMemcpyHostToDevice, st);
+    if (cudaStreamSynchronize(st) != cudaSuccess) {
+        free_all();
+        err = "TP worker cannot write prompt expert tables";
+        return false;
+    }
+    began_ = true;
+    return true;
+}
+
 bool PromptPath::end(cudaStream_t st, std::string& err) {
     if (!began_) return true;
     began_ = false;
-    if (!staging_ && m_.experts()->all_on_card() && rows_ <= kGridRows) {
+    if (!staging_ && m_.experts()->all_on_card() && rows_ <= max_chunk()) {
+        const uint64_t keep_free = rows_ > kGridRows ? (10ull << 30) : (8ull << 30);
         size_t free_b = 0, total_b = 0;
         if (rows_ <= kMinChunk ||
-            (core::gpu_mem_info(&free_b, &total_b) == cudaSuccess && free_b >= 8ull * (1ull << 30))) {
+            (core::gpu_mem_info(&free_b, &total_b) == cudaSuccess && free_b >= keep_free)) {
             cached_small_ = true;
             return true;
         }
@@ -463,8 +596,17 @@ bool PromptPath::end(cudaStream_t st, std::string& err) {
     return restore_tier(st, err);
 }
 
+void PromptPath::release_cached() {
+    if (!began_ && cached_small_) {
+        if (copy_) cudaStreamSynchronize(copy_);
+        if (aux_) cudaStreamSynchronize(aux_);
+        cached_small_ = false;
+        free_all();
+    }
+}
+
 uint64_t PromptPath::held_bytes() const {
-    if (!began_) return 0;
+    if (!began_ && !cached_small_) return 0;
     return work_bytes(rows_) + (staging_ ? 2 * (uint64_t) stage_n_ * m_.stage_slot() + 4096 : 0);
 }
 
@@ -871,6 +1013,20 @@ void PromptPath::bf16(const uint16_t* w, int64_t n_out, int64_t K, const float* 
 void PromptPath::bf16_preq(const uint16_t* w, int64_t n_out, int64_t K, int rows, float* y, int64_t ld_y, cudaStream_t st) {
     if (K > m_.geo().n_embd) throw std::runtime_error("mistral5 prompt bf16: K past the model width");
     gemm_xb(w, n_out, K, rows, y, ld_y, false, st);
+}
+
+void PromptPath::bf16_preq_bf16(const uint16_t* w, int64_t n_out, int64_t K, int rows, uint16_t* y, int64_t ld_y,
+                                cudaStream_t st) {
+    if (K > m_.geo().n_embd) throw std::runtime_error("mistral5 prompt bf16_bf16: K past the model width");
+    const cublasHandle_t h = (cublasHandle_t) blas_;
+    cublasSetStream(h, st);
+    cublasSetWorkspace(h, blas_ws_, kBlasWorkspace);
+    const float one = 1.0f, beta = 0.0f;
+    const cublasStatus_t e = cublasGemmEx(h, CUBLAS_OP_T, CUBLAS_OP_N, (int) n_out, rows, (int) K, &one, w, CUDA_R_16BF,
+                                          (int) K, xb_, CUDA_R_16BF, (int) K, &beta, y, CUDA_R_16BF, (int) ld_y,
+                                          CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT);
+    if (e != CUBLAS_STATUS_SUCCESS)
+        throw std::runtime_error("mistral5 prompt bf16_bf16: cuBLAS status " + std::to_string((int) e));
 }
 
 // y [rows][ld_y] (+)= xb_ [rows][K] . w^T on the BF16 tensor cores, FP32 accumulation.

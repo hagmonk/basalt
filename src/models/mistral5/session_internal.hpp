@@ -9,6 +9,7 @@
 // the next call, whose position says how many rows were kept, moves the kept state on by those rows (settle).
 #pragma once
 
+#include "basalt/core/conversation_buffer.hpp"
 #include "basalt/core/graph.hpp"
 #include "basalt/core/head_draws.hpp"
 #include "basalt/core/pooled_kv.hpp"
@@ -23,9 +24,11 @@
 #include <cuda_runtime.h>
 
 #include <limits>
+#include <list>
 #include <map>
 #include <set>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace basalt::models::mistral5 {
@@ -138,6 +141,12 @@ struct BatchScratch {
     kernels::SamplerParams rows_p[kBatchCap];   // the slots' settings batch_draw_together found for this window
     uint64_t stage_n = 0;
     bool vhead = false;
+    std::list<std::vector<uint64_t>> tp_graph_lru;
+    std::map<std::vector<uint64_t>, std::pair<uint64_t, std::list<std::vector<uint64_t>>::iterator>> tp_graph_ids;
+    std::list<std::vector<uint64_t>> tp_seen_lru;
+    std::map<std::vector<uint64_t>, std::list<std::vector<uint64_t>>::iterator> tp_seen;
+    std::unordered_map<uint64_t, core::CapturedGraph> tp_graphs;
+    uint64_t next_tp_graph_id = 1;
     std::vector<void*> bufs;
     model::BatchShared shared;
     ~BatchScratch();
@@ -147,9 +156,10 @@ bool batch_init(BatchScratch& b, const Geometry& g, int rows, int64_t context, i
 
 class Session final : public model::BatchSession {
 public:
-    explicit Session(Mistral5Model& m) : m_(m), g_(m.geo()) {}
+    explicit Session(Mistral5Model& m, int slot_id = 0) : m_(m), g_(m.geo()), slot_id_(slot_id) {}
     ~Session() override;
     bool init(std::string& err);
+    int slot_id() const { return slot_id_; }
 
     // session_decode.cpp
     model::Result decode_window(const model::DecodeRequest& r) override;
@@ -164,7 +174,8 @@ public:
     ExpertCounts expert_counts() const override;
     std::vector<CardExperts> experts_by_card() const override;
     bool expert_map(int64_t& total, std::vector<uint8_t>& homes, std::vector<uint32_t>& routed) override;
-    int max_window() const override { return m_.drafts() > 0 ? m_.drafts() + 1 : 1; }
+    int max_window() const override { return m_.drafts() > 0 ? m_.window_cap() : 1; }
+    int min_lookup_extend_drafts() const override { return 3; }
     int max_verify_window() const override { return kRows; }
     bool copy_drafts() const override { return true; }
     std::pair<int, int> routed_experts() const override { return {g_.n_used, g_.n_expert}; }
@@ -198,7 +209,7 @@ public:
         if (!is_sm121 || slots <= 1) return m_.batch_rows();
         static const int cap5 = [] {
             if (const char* e = std::getenv("MISTRAL5_ROUND_ROWS_5")) return std::atoi(e);
-            return 1;
+            return 2;
         }();
         if (slots >= 5 && cap5 > 0) return std::min(m_.batch_rows(), slots * cap5);
         return m_.batch_rows();
@@ -242,6 +253,7 @@ protected:
 
 private:
     friend class PromptPath;
+    friend class Mistral5Model;
     /// A batch window's segment: its session's rows [row0, row0 + rows) at pos, its keys' bound.
     /// sdsa's `state` for each segment's MTP cache (a batch of drafts); -1: the caller's cache `c` for every row.
     static constexpr int kMtpState = -2;
@@ -273,10 +285,11 @@ private:
     // session_forward.cpp
     void stage(Work& w, const int32_t* tokens, int rows, int64_t pos0);
     bool forward(const int32_t* tokens, int rows, int64_t pos0, int head, const float* embeds, std::string& err,
-                 bool use_vhead = false);
+                 bool use_vhead = false, const float* host_embeds = nullptr);
     bool check(std::string& err);
     void mx8(Work& w, const Mx8& m, const float* x, int rows, float* y, bool quantize = true);
     void mx8_xq(const Mx8& m, const void* xq, int rows, float* y);
+    void run_head(Work& w, const float* hx, int rows, float* out_logits, bool use_vhead);
     /// y [rows][ld_y] = x [rows][K] . w^T, w BF16 [n_out][K]: a window's on the BF16 GEMV, a prompt chunk's on the tensor cores.
     void bf16(const uint16_t* w, int64_t n_out, int64_t K, const float* x, int rows, float* y, int64_t ld_y);
     void body(Work& w, int rows, int head, int64_t keys, bool window, int only_block = -1, bool use_vhead = false);
@@ -289,10 +302,14 @@ private:
     void moe(Work& w, const MoeWeights& mw, const float* x, int rows, bool ring, float* out);
     void moe_start(Work& w, const MoeWeights& mw, const float* x, int rows, bool ring);
     void moe_finish(Work& w, const MoeWeights& mw, int rows, bool ring, float* out, const Mx8* warm = nullptr);
+    void moe_sum_only(Work& w, const MoeWeights& mw, int rows, bool ring, float* lat_partial, cudaStream_t st,
+                      const Mx8* warm = nullptr);
+    void moe_reduce_and_up(Work& w, const MoeWeights& mw, int rows, float* sh_and_lat, float* out, bool bf16_upd = false);
     void moe_route(Work& w, const MoeWeights& mw, const float* x, int rows, bool ring);
     void decode_send(Work& w, const MoeWeights& mw, int rows, bool ring);
     void decode_own(Work& w, const MoeWeights& mw, int rows);
     void decode_own_fused(Work& w, const MoeWeights& mw, int rows, float* out);
+    void decode_own_tp_sum(Work& w, const MoeWeights& mw, int rows, float* lat_partial);
     int chunk_from() const;
     /// Up to `rows` rows through the prompt path; `rows` comes back as those taken (the path's buffers may hold fewer).
     bool prefill_step(const int32_t* tokens, const float* embeds, int& rows, int64_t pos0, bool& windows, std::string& err,
@@ -312,8 +329,36 @@ private:
     model::Result draft_ready(int64_t pos, int& n);
     void draft_rows(int rows, int n, int64_t keys);
 
+    // tp_worker.cpp: headless rank-1 tensor-parallel lockstep handlers
+    bool tp_kv_back(int64_t positions, std::string& err);
+    void tp_kv_trim(int64_t positions);
+    bool tp_settle(int64_t pos, std::string& err);
+    bool tp_prompt_end(bool release_cached, std::string& err);
+    void tp_set_stale(bool v) { stale_ = v; }
+    bool tp_history_flush(std::string& err);
+    bool tp_forward(const int32_t* tokens, int rows, int64_t pos0, const float* host_embeds, TpGraphMode mode,
+                    uint64_t key, std::string& err);
+    bool tp_prefill_pass(int64_t pos0, int rows, int R, int S, const int32_t* tokens, const float* embeds,
+                         bool skip_mtp, std::string& err);
+    bool tp_draft_begin(int32_t anchor, int64_t pos, int n, TpGraphMode mode, uint64_t key, std::string& err);
+    bool tp_draft_batch(Session* const* all_sessions, int total_slots, int most, int64_t most_keys,
+                        const TpDraftBatchItem* items, int count, std::string& err);
+    bool tp_batch_decode(Session* const* all_sessions, int total_slots, int total_rows, const TpBatchSeg* segs,
+                         int seg_count, const int32_t* tokens, const int32_t* positions, TpGraphMode gmode,
+                         uint64_t gid, bool any_head, bool use_vhead, std::string& err);
+    bool tp_exact_head(int row0, int n_rows, bool from_end, std::string& err);
+    bool tp_batch_prompt(Session* const* all_sessions, int total_slots, int total_rows, int chunk_rows,
+                         const TpBatchSeg* segs, int seg_count, const int32_t* tokens, const int32_t* positions,
+                         std::string& err);
+    bool tp_save_running(int64_t pos, std::vector<uint8_t>& out, std::string& err);
+    bool tp_restore_running(int64_t pos, const std::vector<uint8_t>& in, std::string& err);
+    bool tp_save_cells_local(int64_t positions, core::ConversationBuffer& out, std::string& err);
+    bool tp_restore_cells_local(int64_t positions, const core::ConversationBuffer& in, std::string& err);
+    bool tp_restore_cells(int64_t positions, const uint8_t* data, size_t bytes, std::string& err);
+
     Mistral5Model& m_;
     const Geometry& g_;
+    int slot_id_ = 0;
     cudaStream_t stream_ = nullptr;
     // a window's routed experts run beside the block's mixer and shared expert: forked to side_ after the block's
     // reads, joined before their merge

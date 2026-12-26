@@ -26,7 +26,7 @@ bool Session::can_use_vhead(const model::DecodeRequest& r, int ncols, bool want_
     e.want_logits = want_logits;
     e.has_proxy = m_.head_vproxy() != nullptr;
     e.has_ws = m_.vhead_ws() != nullptr;
-    e.shape_supported = bk::mx_vhead_supported((int) g_.n_embd, (int) g_.n_vocab, ncols);
+    e.shape_supported = bk::mx_vhead_supported((int) g_.n_embd, (int) m_.head().rows, ncols);
     e.bias_on = draws_.bias_on() || sp.logit_bias != nullptr;
     e.has_mask = sp.allow_mask != nullptr;
     e.has_penalties = r.history != nullptr && r.history_len > 0 &&
@@ -43,7 +43,16 @@ bool Session::ensure_exact_head(std::string& err) {
                 e = "cannot recompute exact head logits";
                 return false;
             }
-            mx8(w_, m_.head(), tap_ + (size_t) (win_rows_ - n_rows) * g_.n_embd, n_rows, logits_, true);
+            if (m_.head_sharded() && m_.tp_leader()) {
+                TpHeader h{};
+                h.op = (uint8_t) TpOp::ExactHead;
+                h.flags = 0;
+                h.slot = (uint16_t) slot_id_;
+                h.aux = (uint32_t) n_rows;
+                h.pos = 0;
+                if (!m_.tp_send(h, nullptr, 0, false, &e)) return false;
+            }
+            run_head(w_, tap_ + (size_t) (win_rows_ - n_rows) * g_.n_embd, n_rows, logits_, false);
             return check(e);
         },
         err);
@@ -195,6 +204,18 @@ model::Result Session::set_low_memory(bool low, int64_t& expert_slots) {
     direct_.clear();
     ds_.graphs.clear();
     ds_.direct.clear();
+    m_.batch().tp_graphs.clear();
+    m_.batch().tp_graph_ids.clear();
+    m_.batch().tp_graph_lru.clear();
+    m_.batch().tp_seen.clear();
+    m_.batch().tp_seen_lru.clear();
+    if (m_.tp_leader()) {
+        TpHeader h{};
+        h.op = (uint8_t) TpOp::SetLowMemory;
+        h.flags = low ? 1 : 0;
+        h.slot = (uint16_t) slot_id_;
+        if (!m_.tp_send(h, nullptr, 0, true, &e)) return {model::Status::Error, "mistral5 tp sleep: " + e};
+    }
     expert_slots = t->gpu_slots();
     return {};
 }

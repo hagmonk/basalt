@@ -69,9 +69,14 @@ class _Nvml:
         _fields_ = [("version", ctypes.c_uint), ("total", ctypes.c_ulonglong), ("reserved", ctypes.c_ulonglong),
                     ("free", ctypes.c_ulonglong), ("used", ctypes.c_ulonglong)]
 
+    NVML_ERROR_NOT_SUPPORTED = 3
+    _mem_supported = True
+
     def __init__(self, index=0):
         self.lib = _load_nvml()
         self.dev = None
+        self._unsupported = set()
+        self._mem_supported = True
         if self.lib is None:
             return
         try:
@@ -104,11 +109,20 @@ class _Nvml:
         return None
 
     def _ull(self, fn, *args):
+        unsupported = self.__dict__.setdefault("_unsupported", set())
+        key = (fn, *(getattr(a, "value", a) for a in args))
+        if key in unsupported:
+            return None
         v = ctypes.c_ulonglong()
         try:
-            return v.value if getattr(self.lib, fn)(self.dev, *args, ctypes.byref(v)) == 0 else None
+            rc = getattr(self.lib, fn)(self.dev, *args, ctypes.byref(v))
         except (AttributeError, OSError):
+            unsupported.add(key)
             return None
+        if rc == self.NVML_ERROR_NOT_SUPPORTED:
+            unsupported.add(key)
+            return None
+        return v.value if rc == 0 else None
 
     def throttle(self):
         """Why the clocks are held down now, in words ("" when nothing holds them; None when NVML cannot say)."""
@@ -120,11 +134,20 @@ class _Nvml:
         return ", ".join(name for bit, name in THROTTLE_REASONS if bits & bit)
 
     def _uint(self, fn, *args):
+        unsupported = self.__dict__.setdefault("_unsupported", set())
+        key = (fn, *(getattr(a, "value", a) for a in args))
+        if key in unsupported:
+            return None
         v = ctypes.c_uint()
         try:
-            return v.value if getattr(self.lib, fn)(self.dev, *args, ctypes.byref(v)) == 0 else None
+            rc = getattr(self.lib, fn)(self.dev, *args, ctypes.byref(v))
         except (AttributeError, OSError):
+            unsupported.add(key)
             return None
+        if rc == self.NVML_ERROR_NOT_SUPPORTED:
+            unsupported.add(key)
+            return None
+        return v.value if rc == 0 else None
 
     def name(self):
         buf = ctypes.create_string_buffer(96)
@@ -163,23 +186,33 @@ class _Nvml:
                 out["util"] = u.gpu
         except (AttributeError, OSError):
             pass
-        mem_ok = False
-        fn_v2 = getattr(self.lib, "nvmlDeviceGetMemoryInfo_v2", None)
-        if fn_v2 is not None:
-            m2 = self.MemV2(version=ctypes.sizeof(self.MemV2) | (2 << 24))
-            try:
-                if fn_v2(self.dev, ctypes.byref(m2)) == 0:
-                    out["mem_used"], out["mem_total"] = m2.used, m2.total
-                    mem_ok = True
-            except (AttributeError, OSError):
-                pass
-        if not mem_ok:
-            m = self.Mem()
-            try:
-                if self.lib.nvmlDeviceGetMemoryInfo(self.dev, ctypes.byref(m)) == 0:
-                    out["mem_used"], out["mem_total"] = m.used, m.total
-            except (AttributeError, OSError):
-                pass
+        if self._mem_supported:
+            mem_ok = False
+            v2_unsupported = True
+            v1_unsupported = True
+            fn_v2 = getattr(self.lib, "nvmlDeviceGetMemoryInfo_v2", None)
+            if fn_v2 is not None:
+                m2 = self.MemV2(version=ctypes.sizeof(self.MemV2) | (2 << 24))
+                try:
+                    rc = fn_v2(self.dev, ctypes.byref(m2))
+                    if rc == 0:
+                        out["mem_used"], out["mem_total"] = m2.used, m2.total
+                        mem_ok = True
+                    v2_unsupported = rc == self.NVML_ERROR_NOT_SUPPORTED
+                except (AttributeError, OSError):
+                    v2_unsupported = True
+            if not mem_ok:
+                m = self.Mem()
+                try:
+                    rc = self.lib.nvmlDeviceGetMemoryInfo(self.dev, ctypes.byref(m))
+                    if rc == 0:
+                        out["mem_used"], out["mem_total"] = m.used, m.total
+                        mem_ok = True
+                    v1_unsupported = rc == self.NVML_ERROR_NOT_SUPPORTED
+                except (AttributeError, OSError):
+                    v1_unsupported = True
+            if not mem_ok and v2_unsupported and v1_unsupported:
+                self._mem_supported = False
         out["temp"] = self._uint("nvmlDeviceGetTemperature", ctypes.c_uint(0))          # NVML_TEMPERATURE_GPU
         mw = self._uint("nvmlDeviceGetPowerUsage")
         out["power"] = mw / 1000.0 if mw is not None else None
@@ -188,7 +221,7 @@ class _Nvml:
         out["pcie_gen"] = self._uint("nvmlDeviceGetCurrPcieLinkGeneration")        # drops at idle
         out["pcie_gen_max"] = self._uint("nvmlDeviceGetMaxPcieLinkGeneration")
         out["pcie_width"] = self._uint("nvmlDeviceGetCurrPcieLinkWidth")
-        rx = self._uint("nvmlDeviceGetPcieThroughput", ctypes.c_uint(1))                 # NVML_PCIE_UTIL_RX_BYTES, KB/s
+        rx = self._uint("nvmlDeviceGetPcieThroughput", ctypes.c_uint(1))             # NVML_PCIE_UTIL_RX_BYTES, KB/s
         tx = self._uint("nvmlDeviceGetPcieThroughput", ctypes.c_uint(0))
         out["pcie_rx_mb"] = rx / 1024.0 if rx is not None else None
         out["pcie_tx_mb"] = tx / 1024.0 if tx is not None else None

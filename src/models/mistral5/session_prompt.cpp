@@ -24,9 +24,19 @@ bool Session::score_prompt_logprobs(Work& w, const float* hn, const int32_t* tar
     const int V = g_.n_vocab;
     const int max_step = std::min(kRows, 8);
     std::vector<float> host((size_t) max_step * bk::kLogprobStride);
+    const bool send_rpc = m_.head_sharded() && m_.tp_leader() && (&w == &w_);
     for (int i = 0; i < count; i += max_step) {
         const int m = std::min(max_step, count - i);
-        mx8(w, m_.head(), hn + (size_t) i * E, m, logits_, true);
+        if (send_rpc) {
+            TpHeader h{};
+            h.op = (uint8_t) TpOp::ExactHead;
+            h.flags = 1;
+            h.slot = (uint16_t) slot_id_;
+            h.aux = (uint32_t) m;
+            h.pos = i;
+            if (!m_.tp_send(h, nullptr, 0, false, &err)) return false;
+        }
+        run_head(w, hn + (size_t) i * E, m, logits_, false);
         if (cudaMemcpyAsync(pick_ + 16, targets + i, (size_t) m * sizeof(int32_t), cudaMemcpyHostToDevice, stream_) != cudaSuccess) {
             err = "prompt logprobs target copy failed";
             return false;
@@ -58,7 +68,7 @@ bool Session::prefill_step(const int32_t* tokens, const float* embeds, int& rows
             err = "cannot copy the picture's rows";
             return false;
         }
-        if (!forward(tokens, rows, pos0, 0, embeds ? w_.hn : nullptr, err)) return false;
+        if (!forward(tokens, rows, pos0, 0, embeds ? w_.hn : nullptr, err, false, embeds)) return false;
         if (lp_targets && lp_out && !score_prompt_logprobs(w_, tap_, lp_targets, rows, lp_out, err)) return false;
         return true;
     }
@@ -68,6 +78,22 @@ bool Session::prefill_step(const int32_t* tokens, const float* embeds, int& rows
     int S = std::max(1, std::min(prompt_->pass_cap(), (rows + R - 1) / R));
     if (S > 1 && rows - (S - 1) * R <= kRows) --S;   // a window-sized tail uses the window kernels
     rows = std::min(rows, S * R);
+    if (m_.tp_leader()) {
+        TpHeader h{};
+        h.op = (uint8_t) TpOp::PrefillPass;
+        h.flags = (uint8_t) ((embeds ? 1u : 0u) | ((lp_targets && lp_out) ? 2u : 0u));
+        h.slot = (uint16_t) slot_id_;
+        h.aux = (uint32_t) rows;
+        h.pos = pos0;
+        h.key = (uint64_t(uint32_t(R)) << 32) | uint32_t(S);
+        if (embeds) {
+            if (!m_.tp_send(h, embeds, (size_t) rows * E * sizeof(float), false, &err)) return false;
+        } else {
+            std::vector<int32_t> tbuf((size_t) rows, 0);
+            if (tokens) std::copy(tokens, tokens + rows, tbuf.begin());
+            if (!m_.tp_send(h, tbuf.data(), tbuf.size() * sizeof(int32_t), false, &err)) return false;
+        }
+    }
     Work& w = prompt_->work();
     const auto n_of = [&](int s) { return std::min(R, rows - s * R); };
     const auto at = [&](int s) { return pos0 + (int64_t) s * R; };
@@ -93,7 +119,7 @@ bool Session::prefill_step(const int32_t* tokens, const float* embeds, int& rows
             // The host runs well ahead of the card, so a stop is looked for every few blocks after the card has caught up
             // (it is idle for the time the next launches take). A stopped pass leaves the session stale, as a stop between
             // passes does: nothing continues from it.
-            if (stop_ && *stop_ && bi > 0 && bi % kStopEvery == 0) {
+            if (!m_.tp_active() && stop_ && *stop_ && bi > 0 && bi % kStopEvery == 0) {
                 cudaStreamSynchronize(stream_);
                 if ((*stop_)()) {
                     stopped = true;
@@ -156,7 +182,15 @@ bool Session::prefill_step(const int32_t* tokens, const float* embeds, int& rows
 // The prompt path's room back to the tier, before windows decode.
 int Session::prefill_window_rows() const { return m_.slots() > 1 ? PromptPath::max_chunk() : 0; }
 
-bool Session::prompt_end(std::string& err) { return prompt_->end(stream_, err); }
+bool Session::prompt_end(std::string& err) {
+    if (m_.tp_leader() && prompt_->began()) {
+        TpHeader h{};
+        h.op = (uint8_t) TpOp::PromptEnd;
+        h.slot = (uint16_t) slot_id_;
+        if (!m_.tp_send(h, nullptr, 0, false, &err)) return false;
+    }
+    return prompt_->end(stream_, err);
+}
 
 // The rows from which a read runs as a chunk rather than windows: a chunk copies in every expert the card lacks (about
 // a second when most are off it, the time of some 300 rows in windows), so with experts off the card from kCopiedFrom.
@@ -259,6 +293,13 @@ model::Result Session::prompt_logprobs(const int32_t* tokens, int n, std::vector
     vhead_.record(false, 0);
     if (!prompt_end(err)) return {model::Status::Error, "mistral5: " + err};
     stale_ = true;
+    if (m_.tp_leader()) {
+        TpHeader h{};
+        h.op = (uint8_t) TpOp::SetStale;
+        h.flags = 1;
+        h.slot = (uint16_t) slot_id_;
+        (void) m_.tp_send(h, nullptr, 0, false);
+    }
     return {};
 }
 

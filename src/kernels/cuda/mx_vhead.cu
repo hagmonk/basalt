@@ -1186,4 +1186,282 @@ void mx_vhead(const void* proxy, const void* weights, const void* x_q8_1, float*
     }
 }
 
+namespace {
+
+constexpr int kPackThreads = 256;
+constexpr int kPackBins = 256;
+constexpr int kPackCandCap = 512;
+
+// Extract exact local top-64 (val, global_id) per column into pack_out[col][tp_rank][64][2], zeroing the peer slot.
+// Uses at most 2 histogram refinement passes over L2-resident local_logits, then warp-reduced selection over <= 512
+// candidates in shared memory. Zero stack spills, ~6 KiB SMEM, 100% CUDA-Graph capturable.
+__global__ void __launch_bounds__(kPackThreads)
+mx_vhead_pack_topk64_kernel(const float* __restrict__ local_logits, int n_local, int global_offset, int tp_rank,
+                            float* __restrict__ pack_out) {
+    pdl_wait();
+    const int col = (int) blockIdx.x;
+    const int tid = (int) threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const float* row = local_logits + (size_t) col * (size_t) n_local;
+    float* dst_mine = pack_out + ((size_t) col * 2 + (size_t) tp_rank) * (2 * kMxVheadShardTopK);
+    float* dst_peer = pack_out + ((size_t) col * 2 + (size_t) (1 - tp_rank)) * (2 * kMxVheadShardTopK);
+
+    // Zero peer slot in parallel (128 floats).
+    if (tid < 2 * kMxVheadShardTopK) dst_peer[tid] = 0.0f;
+
+    __shared__ float s_min[8], s_max[8];
+    __shared__ unsigned s_hist[kPackBins];
+    __shared__ float s_out_v[kMxVheadShardTopK];
+    __shared__ int s_out_i[kMxVheadShardTopK];
+    __shared__ float s_cand_v[kPackCandCap];
+    __shared__ int s_cand_i[kPackCandCap];
+    __shared__ unsigned s_above_cnt;
+    __shared__ unsigned s_eq_cnt;
+    __shared__ float s_lo, s_hi;
+    __shared__ int s_bcut;
+    __shared__ float s_wval[8];
+    __shared__ int s_widx[8];
+
+    // Pass 1: find finite min/max of local_logits.
+    float tmax = -1e38f;
+    float tmin = 1e38f;
+    for (int i = tid; i < n_local; i += kPackThreads) {
+        const float v = row[i];
+        if (isfinite(v)) {
+            tmax = fmaxf(tmax, v);
+            tmin = fminf(tmin, v);
+        }
+    }
+#pragma unroll
+    for (int o = 16; o; o >>= 1) {
+        tmax = fmaxf(tmax, __shfl_xor_sync(0xffffffffu, tmax, o));
+        tmin = fminf(tmin, __shfl_xor_sync(0xffffffffu, tmin, o));
+    }
+    if (lane == 0) {
+        s_max[warp] = tmax;
+        s_min[warp] = tmin;
+    }
+    __syncthreads();
+    if (tid == 0) {
+        float gmax = s_max[0], gmin = s_min[0];
+        for (int w = 1; w < 8; ++w) {
+            gmax = fmaxf(gmax, s_max[w]);
+            gmin = fminf(gmin, s_min[w]);
+        }
+        s_hi = gmax;
+        s_lo = gmin;
+        s_above_cnt = 0u;
+        s_eq_cnt = 0u;
+    }
+    __syncthreads();
+
+    const int take_k = n_local < kMxVheadShardTopK ? n_local : kMxVheadShardTopK;
+    if (s_hi <= s_lo || n_local <= kMxVheadShardTopK) {
+        if (tid < kMxVheadShardTopK) {
+            const int idx = tid < take_k ? tid : 0;
+            const float val = tid < take_k ? (isfinite(row[idx]) ? row[idx] : -1e30f) : -1e30f;
+            dst_mine[2 * tid + 0] = val;
+            dst_mine[2 * tid + 1] = (float) (global_offset + idx);
+        }
+        pdl_launch_dependents();
+        return;
+    }
+
+    // Up to 2 histogram passes to narrow the cutoff bin so <= kPackCandCap elements fall in it.
+    for (int pass = 0; pass < 2; ++pass) {
+        s_hist[tid] = 0u;
+        __syncthreads();
+        const float lo = s_lo, hi = s_hi;
+        const float span = hi - lo;
+        const float scale = span > 0.0f ? ((float) (kPackBins - 1) / span) : 0.0f;
+        for (int i = tid; i < n_local; i += kPackThreads) {
+            const float v = row[i];
+            if (isfinite(v) && v >= lo && v <= hi) {
+                int b = (int) floorf((v - lo) * scale);
+                b = min(kPackBins - 1, max(0, b));
+                atomicAdd(&s_hist[b], 1u);
+            }
+        }
+        __syncthreads();
+        if (tid == 0) {
+            unsigned acc = s_above_cnt;
+            int cut = 0;
+            for (int b = kPackBins - 1; b >= 0; --b) {
+                if (acc + s_hist[b] >= (unsigned) take_k) {
+                    cut = b;
+                    break;
+                }
+                acc += s_hist[b];
+            }
+            s_bcut = cut;
+        }
+        __syncthreads();
+        const int cut = s_bcut;
+        const float bin_w = span / (float) (kPackBins - 1);
+        const float cut_lo = (cut == 0) ? lo : (lo + (float) cut * bin_w);
+        const float cut_hi = (cut == kPackBins - 1) ? hi : (lo + (float) (cut + 1) * bin_w);
+        // Collect strictly-above elements on this pass (guaranteed < take_k total across passes).
+        for (int i = tid; i < n_local; i += kPackThreads) {
+            const float v = row[i];
+            if (isfinite(v) && v > cut_hi && v <= hi) {
+                const unsigned pos = atomicAdd(&s_above_cnt, 1u);
+                if (pos < (unsigned) take_k) {
+                    s_out_v[pos] = v;
+                    s_out_i[pos] = i;
+                }
+            }
+        }
+        __syncthreads();
+        if (s_above_cnt >= (unsigned) take_k || s_hist[cut] <= (unsigned) kPackCandCap || pass == 1 || cut_hi <= cut_lo) {
+            if (tid == 0) {
+                s_lo = cut_lo;
+                s_hi = cut_hi;
+            }
+            __syncthreads();
+            break;
+        }
+        if (tid == 0) {
+            s_lo = cut_lo;
+            s_hi = cut_hi;
+        }
+        __syncthreads();
+    }
+
+    const int have = (int) min(s_above_cnt, (unsigned) take_k);
+    const int need = take_k - have;
+    if (need > 0) {
+        const float lo = s_lo, hi = s_hi;
+        for (int i = tid; i < n_local; i += kPackThreads) {
+            const float v = row[i];
+            if (isfinite(v) && v >= lo && v <= hi) {
+                const unsigned pos = atomicAdd(&s_eq_cnt, 1u);
+                if (pos < (unsigned) kPackCandCap) {
+                    s_cand_v[pos] = v;
+                    s_cand_i[pos] = i;
+                }
+            }
+        }
+        __syncthreads();
+        const int nc = (int) min(s_eq_cnt, (unsigned) kPackCandCap);
+        for (int k = 0; k < need; ++k) {
+            float bv = -1e38f;
+            int bi = -1;
+            for (int c = tid; c < nc; c += kPackThreads) {
+                const float v = s_cand_v[c];
+                if (v > bv || (v == bv && bi >= 0 && s_cand_i[c] < s_cand_i[bi])) {
+                    bv = v;
+                    bi = c;
+                }
+            }
+#pragma unroll
+            for (int o = 16; o; o >>= 1) {
+                const float ov = __shfl_xor_sync(0xffffffffu, bv, o);
+                const int oi = __shfl_xor_sync(0xffffffffu, bi, o);
+                if (ov > bv || (ov == bv && oi >= 0 && (bi < 0 || s_cand_i[oi] < s_cand_i[bi]))) {
+                    bv = ov;
+                    bi = oi;
+                }
+            }
+            if (lane == 0) {
+                s_wval[warp] = bv;
+                s_widx[warp] = bi;
+            }
+            __syncthreads();
+            if (tid == 0) {
+                float gv = s_wval[0];
+                int gi = s_widx[0];
+                for (int w = 1; w < 8; ++w) {
+                    const float wv = s_wval[w];
+                    const int wi = s_widx[w];
+                    if (wv > gv || (wv == gv && wi >= 0 && (gi < 0 || s_cand_i[wi] < s_cand_i[gi]))) {
+                        gv = wv;
+                        gi = wi;
+                    }
+                }
+                if (gi >= 0) {
+                    s_out_v[have + k] = gv;
+                    s_out_i[have + k] = s_cand_i[gi];
+                    s_cand_v[gi] = -1e38f;
+                } else {
+                    s_out_v[have + k] = -1e30f;
+                    s_out_i[have + k] = 0;
+                }
+            }
+            __syncthreads();
+        }
+    }
+
+    if (tid < kMxVheadShardTopK) {
+        const float val = tid < take_k ? s_out_v[tid] : -1e30f;
+        const int idx = tid < take_k ? s_out_i[tid] : 0;
+        dst_mine[2 * tid + 0] = val;
+        dst_mine[2 * tid + 1] = (float) (global_offset + idx);
+    }
+    pdl_launch_dependents();
+}
+
+__global__ void mx_vhead_fill_floor_kernel(float* __restrict__ out, size_t n_floats) {
+    pdl_wait();
+    const size_t i4 = (size_t) blockIdx.x * blockDim.x + threadIdx.x;
+    const size_t n4 = n_floats >> 2;
+    if (i4 < n4) {
+        reinterpret_cast<float4*>(out)[i4] = make_float4(-1e30f, -1e30f, -1e30f, -1e30f);
+    } else if (i4 == n4) {
+        for (size_t i = n4 << 2; i < n_floats; ++i) out[i] = -1e30f;
+    }
+    pdl_launch_dependents();
+}
+
+__global__ void mx_vhead_scatter_merged_kernel(const float* __restrict__ pack_in, int n_vocab,
+                                               float* __restrict__ full_logits) {
+    pdl_wait();
+    const int col = (int) blockIdx.x;
+    const int tid = (int) threadIdx.x;  // 0..127 (64 from rank 0 + 64 from rank 1)
+    const float* src = pack_in + (size_t) col * (size_t) kMxVheadPackFloatsPerCol;
+    const float val = src[2 * tid + 0];
+    const int id = (int) lrintf(src[2 * tid + 1]);
+    if (id >= 0 && id < n_vocab) full_logits[(size_t) col * (size_t) n_vocab + (size_t) id] = val;
+    pdl_launch_dependents();
+}
+
+__global__ void mx_head_pack_shard_kernel(const float* __restrict__ local_logits, int n_local, int tp_rank,
+                                          float* __restrict__ full_logits) {
+    pdl_wait();
+    const int col = (int) blockIdx.y;
+    const int i = (int) blockIdx.x * (int) blockDim.x + (int) threadIdx.x;
+    if (i >= n_local) return;
+    const size_t full_v = (size_t) n_local * 2;
+    float* dst = full_logits + (size_t) col * full_v;
+    dst[(size_t) tp_rank * (size_t) n_local + (size_t) i] = local_logits[(size_t) col * (size_t) n_local + (size_t) i];
+    dst[(size_t) (1 - tp_rank) * (size_t) n_local + (size_t) i] = 0.0f;
+    pdl_launch_dependents();
+}
+
+}  // namespace
+
+void mx_vhead_pack_topk64(const float* local_logits, int n_local, int ncols, int global_offset, int tp_rank,
+                          float* pack_out, void* stream) {
+    if (ncols <= 0 || n_local <= 0) return;
+    launch_pdl(mx_vhead_pack_topk64_kernel, dim3((unsigned) ncols), dim3(kPackThreads), 0, (cudaStream_t) stream,
+               local_logits, n_local, global_offset, tp_rank, pack_out);
+}
+
+void mx_vhead_scatter_merged(const float* pack_in, int ncols, int n_vocab, float* full_logits, void* stream) {
+    if (ncols <= 0 || n_vocab <= 0) return;
+    const auto s = (cudaStream_t) stream;
+    const size_t total = (size_t) ncols * (size_t) n_vocab;
+    const size_t n4 = (total + 3) >> 2;
+    launch_pdl(mx_vhead_fill_floor_kernel, dim3((unsigned) ((n4 + 255) / 256)), dim3(256), 0, s, full_logits, total);
+    launch_pdl(mx_vhead_scatter_merged_kernel, dim3((unsigned) ncols), dim3(2 * kMxVheadShardTopK), 0, s, pack_in,
+               n_vocab, full_logits);
+}
+
+void mx_head_pack_shard(const float* local_logits, int n_local, int ncols, int tp_rank, float* full_logits,
+                        void* stream) {
+    if (ncols <= 0 || n_local <= 0) return;
+    launch_pdl(mx_head_pack_shard_kernel, dim3((unsigned) ((n_local + 255) / 256), (unsigned) ncols), dim3(256), 0,
+               (cudaStream_t) stream, local_logits, n_local, tp_rank, full_logits);
+}
+
 }  // namespace basalt::kernels

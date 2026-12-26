@@ -452,6 +452,19 @@ void unit_tests() {
         check(d.propose(4, out) == 4 && out[0] == 13 && out[1] == 14 && d.last_match() == 3,
               "ctor clamps max_match_ to clamped min_match_");
     }
+    {   // 3-draft MTP hybrid continuation into an 8-row window (3 neural + 4 suffix = 7 drafts)
+        std::vector<int32_t> doc;
+        for (int i = 0; i < 40; ++i) doc.push_back(9000 + i);
+        for (int i = 0; i < 5; ++i) doc.push_back(9000 + i);  // 5 committed tokens before 3 MTP drafts
+        SuffixDrafter d;
+        d.append(doc.data(), doc.size());
+        const int32_t mtp3[3] = {9005, 9006, 9007};
+        int32_t ext[4] = {};
+        int tail_match = 0;
+        const int n_ext = d.propose_after(mtp3, 3, 4, ext, &tail_match);
+        check(n_ext == 4 && tail_match == 8 && ext[0] == 9008 && ext[3] == 9011,
+              "3-draft MTP tail extends to 7 drafts (8-row window) via suffix index");
+    }
     std::printf("suffix_drafter unit tests: %s\n", g_fail ? "FAILED" : "OK");
 }
 }  // namespace

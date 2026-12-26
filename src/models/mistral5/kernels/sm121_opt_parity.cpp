@@ -169,8 +169,9 @@ void test_mx8_staged(cudaStream_t st) {
     std::printf("sm121_opt_parity: MXFP8 staged 16/16 shape x T={1,2,4,8} bitwise 0-diff OK\n");
 }
 
-void test_zeroskip_a37(cudaStream_t st) {
-    constexpr int LT = 768, NFF = 4096, K_TOP = 10, N_EXP = 16;
+template <int NFF>
+void test_zeroskip_a37_nff(cudaStream_t st) {
+    constexpr int LT = 768, K_TOP = 10, N_EXP = 16;
     const bk::NativeExpertLayout L = bk::native_expert_layout(39, 39, LT, NFF);
     bk::NativeExpertLayout Lg = L;
     bk::native_expert_gateless(Lg, 16.0f);
@@ -206,9 +207,9 @@ void test_zeroskip_a37(cudaStream_t st) {
     ck(cudaMemcpy(d_wtab, h_wtab.data(), N_EXP * sizeof(unsigned long long), cudaMemcpyHostToDevice), "h2d wtab");
 
     // In-place repack of down weights
-    m5::repack_mx4_down(d_tab, N_EXP, Lg.down_off, st);
+    m5::repack_mx4_down(d_tab, N_EXP, Lg.down_off, st, NFF);
 
-    const int max_rows = 8, max_pairs = max_rows * K_TOP;
+    const int max_rows = 16, max_pairs = max_rows * K_TOP;
     float *d_x = nullptr, *d_out_ref = nullptr, *d_out_a37 = nullptr;
     void *d_xq = nullptr, *d_scr = nullptr;
     int32_t *d_ids = nullptr, *d_start = nullptr, *d_ng = nullptr, *d_dst = nullptr, *d_tok = nullptr, *d_cnt = nullptr;
@@ -236,7 +237,7 @@ void test_zeroskip_a37(cudaStream_t st) {
     for (float& v : hx) v = act_dist(rng);
     ck(cudaMemcpy(d_x, hx.data(), hx.size() * 4, cudaMemcpyHostToDevice), "h2d x");
 
-    for (int rows : {1, 4, 8}) {
+    for (int rows : {1, 4, 8, 16}) {
         const int pairs = rows * K_TOP;
         std::vector<int32_t> h_ids(pairs);
         for (int r = 0; r < rows; ++r)
@@ -249,8 +250,8 @@ void test_zeroskip_a37(cudaStream_t st) {
         const int cap_g = std::min(pairs, N_EXP);
 
         bk::native_expert_grouped_gu_only(Lg, d_ptr, d_start, d_ng, d_tok, cap_g, pairs, d_xq, d_scr, st);
-        m5::zeroskip_relu2_down(d_wptr, d_start, d_ng, d_dst, cap_g, pairs, 16.0f, d_scr, d_act_ids, d_cnt, d_out_ref, st);
-        m5::zeroskip_a37_moe(d_ptr, d_wptr, d_start, d_ng, d_dst, d_tok, pairs, d_xq, d_scr, d_act_ids, d_cnt, d_out_a37, st);
+        m5::zeroskip_relu2_down(d_wtab ? d_wptr : d_wptr, d_start, d_ng, d_dst, cap_g, pairs, 16.0f, d_scr, d_act_ids, d_cnt, d_out_ref, st, NFF);
+        m5::zeroskip_a37_moe(d_ptr, d_wptr, d_start, d_ng, d_dst, d_tok, pairs, d_xq, d_scr, d_act_ids, d_cnt, d_out_a37, st, false, NFF);
         ck(cudaStreamSynchronize(st), "sync a37");
 
         std::vector<float> href(size_t(pairs) * LT), ha37(size_t(pairs) * LT);
@@ -268,7 +269,7 @@ void test_zeroskip_a37(cudaStream_t st) {
             std::fprintf(stderr, "zeroskip_a37_moe rows=%d: rel_l2=%.3e > 1e-5\n", rows, rel);
             die("zeroskip_a37_moe parity failed");
         }
-        std::printf("sm121_opt_parity: zeroskip_a37_moe rows=%d pairs=%d rel_l2=%.3e OK\n", rows, pairs, rel);
+        std::printf("sm121_opt_parity: zeroskip_a37_moe<%d> rows=%d pairs=%d rel_l2=%.3e OK\n", NFF, rows, pairs, rel);
     }
 
     cudaFree(d_blobs); cudaFree(d_tab); cudaFree(d_wtab);
@@ -290,7 +291,8 @@ int main() {
     ck(cudaStreamCreate(&st), "stream create");
     test_q40_staged32(st);
     test_mx8_staged(st);
-    test_zeroskip_a37(st);
+    test_zeroskip_a37_nff<4096>(st);
+    test_zeroskip_a37_nff<2048>(st);
     cudaStreamDestroy(st);
     std::printf("mistral5_sm121_opt_parity: all passed\n");
     return 0;

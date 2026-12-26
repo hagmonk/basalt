@@ -154,31 +154,65 @@ bool ExpertTier::load_ram(core::LoadPlan& plan, std::string& err) {
     }
     // every expert's blob: into its RAM place, and onto the card that is its home, in the start's pass (the file's
     // share is not read)
+    if (s_.tp_size > 1 && homes_.file > 0) {
+        err = s_.name + ": tensor parallelism requires all experts resident in VRAM or RAM (0 file spill)";
+        return false;
+    }
     const int experts_file = plan.file_fd(s_.fd);
     int main_device = 0;
     if (cudaGetDevice(&main_device) != cudaSuccess) main_device = 0;
     for (int l = 0; l < n_layers_; ++l) {
+        const ExpertTierSpec::Layer& el = s_.layers[(size_t) l];
+        const bool tp_gateless = s_.tp_size > 1 && el.file_blob_bytes == el.blob_bytes * (uint64_t) s_.tp_size && el.relu2 > 0;
+        if (s_.tp_size > 1 && !tp_gateless) {
+            err = s_.name + ": tensor-parallel expert slicing is supported for gateless [up | down] layers only";
+            return false;
+        }
         for (int e = 0; e < n_expert_; ++e) {
             const size_t idx = (size_t) l * n_expert_ + (size_t) e;
-            core::LoadItem it;
-            it.file = experts_file;
-            it.off = blob_off_at(l, e);
-            it.bytes = blob_bytes_at(l, e);
-            if (ram_idx_[idx] >= 0) {
-                it.host = ram_ptr(l, e);
-                plan.add(it);
-                it.host = nullptr;
-            }
+            auto emit = [&](uint8_t* host_dst, uint8_t* dev_dst, int dev_id) {
+                if (!tp_gateless) {
+                    core::LoadItem it;
+                    it.file = experts_file;
+                    it.off = blob_off_at(l, e);
+                    it.bytes = blob_bytes_at(l, e);
+                    it.host = host_dst;
+                    it.dev = dev_dst;
+                    it.device = dev_id;
+                    plan.add(it);
+                    return;
+                }
+                const uint64_t full_off = s_.range.offset + el.offset + (uint64_t) e * el.file_blob_bytes;
+                const uint64_t full_half = el.file_blob_bytes / 2;
+                const uint64_t part_half = el.blob_bytes / (uint64_t) 2;
+                core::LoadItem up_it;
+                up_it.file = experts_file;
+                up_it.off = full_off + (uint64_t) s_.tp_rank * part_half;
+                up_it.bytes = part_half;
+                up_it.host = host_dst;
+                up_it.dev = dev_dst;
+                up_it.device = dev_id;
+                plan.add(up_it);
+
+                const uint32_t full_dn_row = (uint32_t) (full_half / (uint64_t) s_.n_embd);
+                const uint32_t part_dn_row = full_dn_row / (uint32_t) s_.tp_size;
+                core::LoadItem dn_it;
+                dn_it.file = experts_file;
+                dn_it.off = full_off + full_half;
+                dn_it.bytes = full_half;
+                dn_it.slice_stride = full_dn_row;
+                dn_it.slice_off = (uint32_t) s_.tp_rank * part_dn_row;
+                dn_it.slice_width = part_dn_row;
+                dn_it.host = host_dst ? host_dst + part_half : nullptr;
+                dn_it.dev = dev_dst ? dev_dst + part_half : nullptr;
+                dn_it.device = dev_id;
+                plan.add(dn_it);
+            };
+            if (ram_idx_[idx] >= 0) emit(ram_ptr(l, e), nullptr, main_device);
             if (!device_home.empty() && device_home[idx] >= 0) {
                 const int32_t home = device_home[idx];
-                if (res_[idx] >= 0) {
-                    it.dev = const_cast<uint8_t*>(slot_ptr(home));
-                    it.device = main_device;
-                } else {
-                    it.dev = peer_for(l)->slot_ptr(home);
-                    it.device = peer_for(l)->device();
-                }
-                plan.add(it);
+                if (res_[idx] >= 0) emit(nullptr, const_cast<uint8_t*>(slot_ptr(home)), main_device);
+                else emit(nullptr, peer_for(l)->slot_ptr(home), peer_for(l)->device());
             }
         }
     }

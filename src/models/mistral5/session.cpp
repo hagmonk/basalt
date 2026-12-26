@@ -64,12 +64,17 @@ void lay_work(Work& w, const Geometry& g, int R, int64_t context, A&& a, bool ba
     const bool compact = chunk && compact_sm121 && E == 3072;
     w.R = R;
     w.streams = (chunk && bf16_streams_sm121) ? (float*) a((size_t) R * kStreams * E * 2) : f((int64_t) R * kStreams * E);
+    // Reserve R * (E + n_latent) floats for w.upd (and at least R * (E + n_latent) BF16s in w.xa for MISTRAL5_STREAM_K2)
+    // so TP=2 can pack [shared_expert (E) | routed_lat_sum (n_latent)] into one contiguous all-reduce buffer while
+    // retaining SM121's compact PromptPath scratch savings on w.xr, w.routed, w.proj, and w.xln.
     const size_t mtp_fp32 = (size_t) std::min(R, 4096) * E * 4;
     const size_t row_bf16 = (size_t) R * E * 2;
-    w.xa = compact ? (float*) a(std::max(row_bf16, mtp_fp32)) : f(R * E);
+    const size_t tp_row_bf16 = (size_t) R * (E + g.n_latent) * 2;
+    const int64_t xa_floats = std::max<int64_t>((int64_t) R * E, ((int64_t) R * (E + g.n_latent) + 1) / 2);
+    w.xa = compact ? (float*) a(std::max(tp_row_bf16, mtp_fp32)) : f(xa_floats);
     w.xr = compact ? (float*) a(mtp_fp32) : f(R * E);
     w.xf = f(R * E);
-    w.upd = f(R * E);
+    w.upd = f((int64_t) R * (E + g.n_latent));
     w.routed = compact ? (float*) a(std::max(row_bf16, (size_t) std::min(R, 512) * E * 4)) : f(R * E);
     w.hn = f(R * E);
     // In a prompt the routed experts finish before the mixer starts, and the shared MLP
@@ -466,6 +471,13 @@ void Session::normalize_gconv() {
 // block's caches of the positions whose next token is now known.
 bool Session::settle(int64_t pos, std::string& err) {
     if (pos == 0) {   // a new conversation
+        if (m_.tp_leader()) {
+            TpHeader h{};
+            h.op = (uint8_t) TpOp::Settle;
+            h.slot = (uint16_t) slot_id_;
+            h.pos = 0;
+            if (!m_.tp_send(h, nullptr, 0, false, &err)) return false;
+        }
         win_rows_ = 0;
         mtp_next_ = 0;
         gconv_head_ = 0;
@@ -486,6 +498,13 @@ bool Session::settle(int64_t pos, std::string& err) {
     if (kept < 1 || kept > win_rows_) {
         err = "position " + std::to_string((long long) pos) + " is not reachable from the last window";
         return false;
+    }
+    if (m_.tp_leader()) {
+        TpHeader h{};
+        h.op = (uint8_t) TpOp::Settle;
+        h.slot = (uint16_t) slot_id_;
+        h.pos = pos;
+        if (!m_.tp_send(h, nullptr, 0, false, &err)) return false;
     }
     const int n = (int) kept;
     m_.experts()->settle_rows(win_row0_, n);
@@ -549,8 +568,8 @@ bool Session::settle(int64_t pos, std::string& err) {
     return true;
 }
 
-std::unique_ptr<model::ModelSession> make_session(Mistral5Model& model, std::string& err) {
-    auto s = std::make_unique<Session>(model);
+std::unique_ptr<model::ModelSession> make_session(Mistral5Model& model, std::string& err, int slot_id) {
+    auto s = std::make_unique<Session>(model, slot_id);
     if (!s->init(err)) return nullptr;
     return s;
 }
