@@ -206,7 +206,9 @@ model::Result Session::set_low_memory(bool low, int64_t& expert_slots) {
     ds_.direct.clear();
     m_.batch().tp_graphs.clear();
     m_.batch().tp_graph_ids.clear();
-    m_.batch().tp_direct.clear();
+    m_.batch().tp_graph_lru.clear();
+    m_.batch().tp_seen.clear();
+    m_.batch().tp_seen_lru.clear();
     if (m_.tp_leader()) {
         TpHeader h{};
         h.op = (uint8_t) TpOp::SetLowMemory;
