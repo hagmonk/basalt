@@ -9,6 +9,7 @@
 // the next call, whose position says how many rows were kept, moves the kept state on by those rows (settle).
 #pragma once
 
+#include "basalt/core/conversation_buffer.hpp"
 #include "basalt/core/graph.hpp"
 #include "basalt/core/head_draws.hpp"
 #include "basalt/core/pooled_kv.hpp"
