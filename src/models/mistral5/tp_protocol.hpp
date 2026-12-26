@@ -27,6 +27,7 @@ enum class TpOp : uint8_t {
     SetLowMemory = 17,
     BatchPrompt = 18,
     ExactHead = 19,
+    SaveCells = 20,
 };
 
 enum class TpGraphMode : uint8_t {
@@ -43,6 +44,7 @@ struct TpModelVerify {
     int64_t ctx = 0;
     int32_t head_sharded = 0;
     int32_t side_comm = 0;
+    uint64_t kv_pool_budget = 0;
 };
 
 struct TpHeader {

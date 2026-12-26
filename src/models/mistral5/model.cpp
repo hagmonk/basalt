@@ -1089,6 +1089,30 @@ model::Result Mistral5Model::attach(const model::LoadRequest& req, std::vector<s
     }
     for (auto& x : sessions)
         if (model::Result r = x->prepare(); !r.ok()) return r;
+    uint64_t target_kv_budget = kv_pool_.pool.budget();
+    if (slots_ > 1 && experts_ && experts_->all_on_card()) {
+        double mult = std::min<double>((double) slots_, 2.5);
+        if (const char* e = std::getenv("MISTRAL5_KV_POOL_MULT")) {
+            const double v = std::atof(e);
+            if (v >= 1.0) mult = std::min<double>((double) slots_, v);
+        }
+        if (mult > 1.0) {
+            size_t free_now = 0, total_now = 0;
+            if (basalt::core::gpu_mem_info(&free_now, &total_now) == cudaSuccess) {
+                const uint64_t prompt_32k = PromptPath::buffer_bytes(pack_.geo, ctx_, PromptPath::max_chunk()) + (256ull << 20);
+                const uint64_t host_cushion = tp_cfg_.active() ? (10ull << 30) : (6ull << 30);
+                const uint64_t keep_aside = (uint64_t) reserve_mib_ * kMiB + prompt_32k + host_cushion;
+                if (free_now > keep_aside) {
+                    const uint64_t extra_room = (uint64_t) free_now - keep_aside;
+                    const uint64_t one_conv_cells = cell_bytes(pack_.geo, kv_, mtp_) * (uint64_t) ctx_;
+                    const uint64_t desired_extra = (uint64_t) ((mult - 1.0) * (double) one_conv_cells);
+                    target_kv_budget += std::min(extra_room, desired_extra);
+                }
+            } else {
+                cudaGetLastError();
+            }
+        }
+    }
     if (tp_cfg_.active()) {
         if (!tp_.init(tp_cfg_, device_, err)) return {model::Status::Error, "mistral5 tp: " + err};
         const char* sr_env = std::getenv("MISTRAL5_TP_SIDE_REDUCE");
@@ -1120,7 +1144,8 @@ model::Result Mistral5Model::attach(const model::LoadRequest& req, std::vector<s
             }
         }
         const int32_t side_flags = (my_side_ok ? 1 : 0) | (want_sr ? 2 : 0);
-        TpModelVerify mine{slots_, (int32_t) kv_, (int32_t) mtp_, drafts_, ctx_, (int32_t) head_sharded_, side_flags},
+        TpModelVerify mine{slots_, (int32_t) kv_, (int32_t) mtp_, drafts_, ctx_, (int32_t) head_sharded_, side_flags,
+                           target_kv_budget},
             peer{};
         if (!tp_.send_raw(&mine, sizeof(mine), err) || !tp_.recv_raw(&peer, sizeof(peer), err))
             return {model::Status::Error, "mistral5 tp verify: " + err};
@@ -1129,6 +1154,7 @@ model::Result Mistral5Model::attach(const model::LoadRequest& req, std::vector<s
             return {model::Status::Error,
                     "mistral5 tp: rank 0 and rank 1 configuration mismatch (--max-running / --max-context / --kv / --spec / MISTRAL5_TP_SHARD_HEAD must match)"};
         }
+        target_kv_budget = std::min(mine.kv_pool_budget, peer.kv_pool_budget);
         const bool both_side = ((mine.side_comm & 1) != 0) && ((peer.side_comm & 1) != 0);
         if (!both_side && tp_side_.active()) tp_side_.close();
         tp_side_reduce_ = both_side && ((mine.side_comm & 2) != 0) && ((peer.side_comm & 2) != 0);
@@ -1137,6 +1163,17 @@ model::Result Mistral5Model::attach(const model::LoadRequest& req, std::vector<s
                               "TP=2 dual-stream decode collective overlap ready (backend=%s, side_reduce=%d)",
                               tp_side_.backend_name(), (int) tp_side_reduce_);
         }
+    }
+    if (target_kv_budget > kv_pool_.pool.budget()) {
+        kv_pool_.pool.set_budget(target_kv_budget);
+        const uint64_t cb = cell_bytes(pack_.geo, kv_, mtp_);
+        const uint64_t slots_state = (uint64_t) slots_ * slot_bytes(pack_.geo, mtp_);
+        const int64_t approx_toks = (cb > 0 && target_kv_budget > slots_state)
+                                        ? (int64_t) ((target_kv_budget - slots_state) / cb)
+                                        : ctx_;
+        basalt::log::info("basalt mistral5",
+                          "elastic KV pool expanded to %.0f MiB (~%lld tokens across %d slots, 100%% experts on card)",
+                          (double) target_kv_budget / 1048576.0, (long long) approx_toks, slots_);
     }
     return {};
 }

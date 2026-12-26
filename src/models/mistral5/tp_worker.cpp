@@ -12,11 +12,14 @@
 #include "models/mistral5/prompt.hpp"
 
 #include <algorithm>
+#include <cstdlib>
 #include <cstring>
 #include <list>
 #include <unordered_map>
 #include <utility>
 #include <vector>
+
+#include "basalt/core/conversation_buffer.hpp"
 
 namespace basalt::models::mistral5 {
 namespace bk = basalt::kernels;
@@ -55,6 +58,62 @@ private:
     std::unordered_map<uint64_t, std::pair<std::list<uint64_t>::iterator, std::vector<uint8_t>>> map_;
 };
 
+class WorkerCellLru {
+public:
+    static constexpr size_t kMaxEntries = 64;
+    struct Entry {
+        int64_t positions = 0;
+        core::ConversationBuffer buf;
+        size_t bytes = 0;
+    };
+
+    WorkerCellLru() {
+        size_t mib = 3072;
+        if (const char* e = std::getenv("MISTRAL5_TP_CELL_CACHE_MIB")) {
+            const long long v = std::atoll(e);
+            mib = v > 0 ? (size_t) v : (size_t) 0;
+        }
+        max_bytes_ = mib << 20;
+    }
+
+    size_t max_bytes() const { return max_bytes_; }
+
+    bool put(uint64_t id, int64_t positions, core::ConversationBuffer buf) {
+        const size_t b = buf.size();
+        if (max_bytes_ == 0 || b > max_bytes_) return false;
+        if (auto it = map_.find(id); it != map_.end()) {
+            used_bytes_ -= it->second.second.bytes;
+            order_.erase(it->second.first);
+            map_.erase(it);
+        }
+        while (!order_.empty() && (used_bytes_ + b > max_bytes_ || map_.size() >= kMaxEntries)) {
+            const uint64_t victim = order_.back();
+            order_.pop_back();
+            if (auto vit = map_.find(victim); vit != map_.end()) {
+                used_bytes_ -= vit->second.second.bytes;
+                map_.erase(vit);
+            }
+        }
+        order_.push_front(id);
+        used_bytes_ += b;
+        map_.emplace(id, std::make_pair(order_.begin(), Entry{positions, std::move(buf), b}));
+        return true;
+    }
+
+    const Entry* get(uint64_t id) {
+        auto it = map_.find(id);
+        if (it == map_.end()) return nullptr;
+        order_.splice(order_.begin(), order_, it->second.first);
+        return &it->second.second;
+    }
+
+private:
+    size_t max_bytes_ = 0;
+    size_t used_bytes_ = 0;
+    std::list<uint64_t> order_;
+    std::unordered_map<uint64_t, std::pair<std::list<uint64_t>::iterator, Entry>> map_;
+};
+
 }  // namespace
 
 bool Session::tp_kv_back(int64_t positions, std::string& err) {
@@ -66,7 +125,11 @@ void Session::tp_kv_trim(int64_t positions) { kv_trim(positions); }
 
 bool Session::tp_settle(int64_t pos, std::string& err) { return settle(pos, err); }
 
-bool Session::tp_prompt_end(std::string& err) { return prompt_end(err); }
+bool Session::tp_prompt_end(bool release_cached, std::string& err) {
+    if (!prompt_end(err)) return false;
+    if (release_cached) m_.prompt().release_cached();
+    return true;
+}
 
 bool Session::tp_history_flush(std::string& err) { return history_flush(err); }
 
@@ -339,7 +402,8 @@ bool Session::tp_batch_decode(Session* const* all_sessions, int total_slots, int
                     body(b.w, total_rows, head, 0, true, -1, vh);
                     ok = gr.end(stream_, err) && gr.launch(stream_, err);
                 }
-                if (ok) b.tp_graphs.emplace(gid, std::move(gr));
+                if (ok) b.tp_graphs.insert_or_assign(gid, std::move(gr));
+                else b.tp_graphs.erase(gid);
             }
         } catch (const std::exception& e) {
             err = e.what();
@@ -540,6 +604,7 @@ int Mistral5Model::run_tensor_worker(std::vector<std::unique_ptr<model::ModelSes
     }
 
     WorkerCheckpointLru ckpts;
+    WorkerCellLru cell_ckpts;
     std::vector<int32_t> tok_buf;
     std::vector<float> emb_buf;
     std::vector<uint8_t> raw_buf;
@@ -619,7 +684,7 @@ int Mistral5Model::run_tensor_worker(std::vector<std::unique_ptr<model::ModelSes
                 break;
             }
             case TpOp::PromptEnd:
-                if (!s.tp_prompt_end(err)) {
+                if (!s.tp_prompt_end(h.flags != 0, err)) {
                     basalt::log::error("basalt mistral5", "TP worker prompt_end failed: %s", err.c_str());
                     return 1;
                 }
@@ -770,7 +835,35 @@ int Mistral5Model::run_tensor_worker(std::vector<std::unique_ptr<model::ModelSes
                 if (!tp_.send_raw(&ack, 1, err)) return 1;
                 break;
             }
+            case TpOp::SaveCells: {
+                const size_t want_b = (size_t) h.pos * s.cells_bytes(1);
+                uint8_t ack = 0;
+                if (cell_ckpts.max_bytes() == 0 || want_b > cell_ckpts.max_bytes()) {
+                    ack = 2;   // caching disabled or entry exceeds worker budget
+                } else {
+                    core::ConversationBuffer cbuf;
+                    if (!s.tp_save_cells_local(h.pos, cbuf, err)) {
+                        basalt::log::warn("basalt mistral5", "TP worker save_cells failed: %s", err.c_str());
+                        ack = 0;
+                    } else {
+                        ack = cell_ckpts.put(h.key, h.pos, std::move(cbuf)) ? 1 : 2;
+                    }
+                }
+                if (!tp_.send_raw(&ack, 1, err)) return 1;
+                break;
+            }
             case TpOp::RestoreCells: {
+                if (h.flags == 1) {
+                    const WorkerCellLru::Entry* e = cell_ckpts.get(h.key);
+                    uint8_t ack = 2;   // cache miss -> leader falls back to raw bytes
+                    if (e != nullptr && e->positions == h.pos) {
+                        const bool ok = s.tp_restore_cells_local(h.pos, e->buf, err);
+                        if (!ok) basalt::log::warn("basalt mistral5", "TP worker local restore_cells failed: %s", err.c_str());
+                        ack = ok ? 1 : 0;
+                    }
+                    if (!tp_.send_raw(&ack, 1, err)) return 1;
+                    break;
+                }
                 const size_t total_b = (size_t) h.key;
                 raw_buf.resize(total_b);
                 if (total_b > 0 && !tp_.recv_raw(raw_buf.data(), total_b, err)) {

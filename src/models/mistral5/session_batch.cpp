@@ -144,8 +144,8 @@ bool Session::batch_stage(const model::BatchView& v, model::GraphLru<core::Captu
     if (!m_.experts()->begin_window(stream_, err) || !m_.experts()->launch_peers(v.w.rows, err)) return false;
     segs_.clear();
     any_head_ = false;
-    bool all_uniform = true;
-    const int rows0 = v.n > 0 ? v.w.segs[0].rows : 0;
+    bool any_head_local = false;
+    int max_seg_rows = 0;
     VheadBatchSlot bslots[kBatchCap];
     for (int i = 0; i < v.n; ++i) {
         Session* s = static_cast<Session*>(v.ss[i]);
@@ -153,12 +153,13 @@ bool Session::batch_stage(const model::BatchView& v, model::GraphLru<core::Captu
         const int64_t keys = s->keys_of(sg.pos0 + sg.rows - 1);
         segs_.push_back({s, sg.row0, sg.rows, sg.pos0, keys});
         key.push_back((uint64_t) keys);
-        any_head_ = any_head_ || v.head[i] > 0;
-        all_uniform = all_uniform && sg.rows == rows0;
+        any_head_local = any_head_local || v.head[i] > 0;
+        max_seg_rows = std::max(max_seg_rows, sg.rows);
         bslots[i] = {v.head[i], v.head[i] > 0 && s->can_use_vhead(v.reqs[i], v.w.rows, v.reqs[i].logits != nullptr)};
     }
-    // Capture uniform rows==1 (c>=5 / spec=0) and uniform rows==2 (c=4 steady-state spec=2 / C4); avoid churn on mixed lengths.
-    batch_capture_ok_ = all_uniform && (rows0 == 1 || rows0 == 2);
+    any_head_ = any_head_local;
+    // Allow uniform and mixed 1..4-row speculative segments; the first-seen LRU prevents one-off shapes from capturing.
+    batch_capture_ok_ = max_seg_rows >= 1 && max_seg_rows <= 4;
     b.vhead = any_head_ &&
               vhead_batch_eligible(m_.head_vproxy() != nullptr, m_.vhead_ws() != nullptr,
                                    bk::mx_vhead_supported((int) g_.n_embd, (int) m_.head().rows, v.w.rows), bslots, v.n);
@@ -271,8 +272,17 @@ bool Session::batch_forward(const model::BatchView& v, std::string& err) {
                cudaDeviceGetAttribute(&min, cudaDevAttrComputeCapabilityMinor, d) == cudaSuccess &&
                maj == 12 && min == 1;
     }();
-    if (m_.tp_active() && tp_batch_graph_on && m_.tp_graph_ok() && batch_capture_ok_ && m_.experts()->all_on_card()) {
-        constexpr size_t kMaxTpBatchGraphs = 32;
+    static const size_t max_tp_graphs = [] {
+        if (const char* e = std::getenv("MISTRAL5_TP_BATCH_GRAPHS")) {
+            const int v = std::atoi(e);
+            return v > 0 ? (size_t) v : (size_t) 0;
+        }
+        return (size_t) 128;
+    }();
+    std::vector<uint64_t> capture_key;
+    if (m_.tp_active() && tp_batch_graph_on && max_tp_graphs > 0 && m_.tp_graph_ok() && batch_capture_ok_ &&
+        m_.experts()->all_on_card()) {
+        constexpr size_t kMaxTpSeen = 512;
         std::vector<uint64_t> gkey;
         gkey.reserve(2 + segs_.size() * 4);
         gkey.push_back((uint64_t) v.w.rows);
@@ -284,14 +294,34 @@ bool Session::batch_forward(const model::BatchView& v, std::string& err) {
             gkey.push_back((uint64_t) sg.keys);
         }
         if (const auto it = b.tp_graph_ids.find(gkey); it != b.tp_graph_ids.end()) {
+            b.tp_graph_lru.splice(b.tp_graph_lru.begin(), b.tp_graph_lru, it->second.second);
             gmode = TpGraphMode::Replay;
-            gid = it->second;
-        } else if (b.tp_direct.insert(gkey).second || b.tp_graphs.size() >= kMaxTpBatchGraphs) {
+            gid = it->second.first;
+        } else if (const auto sit = b.tp_seen.find(gkey); sit == b.tp_seen.end()) {
+            if (b.tp_seen.size() >= kMaxTpSeen && !b.tp_seen_lru.empty()) {
+                b.tp_seen.erase(b.tp_seen_lru.back());
+                b.tp_seen_lru.pop_back();
+            }
+            b.tp_seen_lru.push_front(gkey);
+            b.tp_seen.emplace(std::move(gkey), b.tp_seen_lru.begin());
             gmode = TpGraphMode::Direct;
         } else {
+            b.tp_seen_lru.splice(b.tp_seen_lru.begin(), b.tp_seen_lru, sit->second);
             gmode = TpGraphMode::CaptureAndLaunch;
-            gid = b.next_tp_graph_id++;
-            b.tp_graph_ids.emplace(std::move(gkey), gid);
+            if (b.tp_graph_ids.size() < max_tp_graphs) {
+                gid = b.next_tp_graph_id++;
+            } else {
+                const std::vector<uint64_t> victim = std::move(b.tp_graph_lru.back());
+                b.tp_graph_lru.pop_back();
+                const auto vit = b.tp_graph_ids.find(victim);
+                gid = vit->second.first;
+                b.tp_graph_ids.erase(vit);
+                if (const auto vs = b.tp_seen.find(victim); vs != b.tp_seen.end()) {
+                    b.tp_seen_lru.erase(vs->second);
+                    b.tp_seen.erase(vs);
+                }
+            }
+            capture_key = std::move(gkey);
         }
     }
     const uint8_t bflags = (uint8_t) (((uint8_t) gmode & 0x03u) | (any_head_ ? 0x04u : 0u) | (b.vhead ? 0x08u : 0u));
@@ -306,13 +336,22 @@ bool Session::batch_forward(const model::BatchView& v, std::string& err) {
             body(w, v.w.rows, any_head_ ? v.w.rows : 0, 0, true, -1, b.vhead);
         } else {
             core::CapturedGraph gr;
-            if (!gr.begin(stream_, err)) return false;
+            if (!gr.begin(stream_, err)) {
+                b.tp_graphs.erase(gid);
+                return false;
+            }
             embed_streams(m_.embedding(), w.io, v.w.rows, g_.n_embd, w.streams, stream_);
             body(w, v.w.rows, any_head_ ? v.w.rows : 0, 0, true, -1, b.vhead);
-            if (!gr.end(stream_, err) || !gr.launch(stream_, err)) return false;
-            b.tp_graphs.emplace(gid, std::move(gr));
+            if (!gr.end(stream_, err) || !gr.launch(stream_, err)) {
+                b.tp_graphs.erase(gid);
+                return false;
+            }
+            b.tp_graphs.insert_or_assign(gid, std::move(gr));
+            b.tp_graph_lru.push_front(capture_key);
+            b.tp_graph_ids.emplace(std::move(capture_key), std::make_pair(gid, b.tp_graph_lru.begin()));
         }
     } catch (const std::exception& e) {
+        if (gmode == TpGraphMode::CaptureAndLaunch) b.tp_graphs.erase(gid);
         err = e.what();
         return false;
     }

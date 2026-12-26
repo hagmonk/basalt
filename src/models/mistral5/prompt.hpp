@@ -86,6 +86,8 @@ public:
     void hold(bool h) { hold_ = h; }
     /// The room back to the tier (its copies refilled); before a window decodes.
     bool end(cudaStream_t st, std::string& err);
+    /// Releases any cached prompt scratch buffers immediately (called under KV-growth memory pressure).
+    void release_cached();
     bool began() const { return began_; }
     /// The device bytes the open buffers and staging hold (0 when not begun): room the prompt already took.
     uint64_t held_bytes() const;

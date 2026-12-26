@@ -23,6 +23,7 @@
 #include <cuda_runtime.h>
 
 #include <limits>
+#include <list>
 #include <map>
 #include <set>
 #include <string>
@@ -139,8 +140,10 @@ struct BatchScratch {
     kernels::SamplerParams rows_p[kBatchCap];   // the slots' settings batch_draw_together found for this window
     uint64_t stage_n = 0;
     bool vhead = false;
-    std::map<std::vector<uint64_t>, uint64_t> tp_graph_ids;
-    std::set<std::vector<uint64_t>> tp_direct;
+    std::list<std::vector<uint64_t>> tp_graph_lru;
+    std::map<std::vector<uint64_t>, std::pair<uint64_t, std::list<std::vector<uint64_t>>::iterator>> tp_graph_ids;
+    std::list<std::vector<uint64_t>> tp_seen_lru;
+    std::map<std::vector<uint64_t>, std::list<std::vector<uint64_t>>::iterator> tp_seen;
     std::unordered_map<uint64_t, core::CapturedGraph> tp_graphs;
     uint64_t next_tp_graph_id = 1;
     std::vector<void*> bufs;
@@ -329,7 +332,7 @@ private:
     bool tp_kv_back(int64_t positions, std::string& err);
     void tp_kv_trim(int64_t positions);
     bool tp_settle(int64_t pos, std::string& err);
-    bool tp_prompt_end(std::string& err);
+    bool tp_prompt_end(bool release_cached, std::string& err);
     void tp_set_stale(bool v) { stale_ = v; }
     bool tp_history_flush(std::string& err);
     bool tp_forward(const int32_t* tokens, int rows, int64_t pos0, const float* host_embeds, TpGraphMode mode,
@@ -348,6 +351,8 @@ private:
                          std::string& err);
     bool tp_save_running(int64_t pos, std::vector<uint8_t>& out, std::string& err);
     bool tp_restore_running(int64_t pos, const std::vector<uint8_t>& in, std::string& err);
+    bool tp_save_cells_local(int64_t positions, core::ConversationBuffer& out, std::string& err);
+    bool tp_restore_cells_local(int64_t positions, const core::ConversationBuffer& in, std::string& err);
     bool tp_restore_cells(int64_t positions, const uint8_t* data, size_t bytes, std::string& err);
 
     Mistral5Model& m_;

@@ -89,6 +89,8 @@ class _Nvml:
                     ("device", ctypes.c_uint), ("pci_device_id", ctypes.c_uint), ("pci_subsystem_id", ctypes.c_uint),
                     ("bus_id", ctypes.c_char * 32)]
 
+    _pcie_tput_supported = True
+
     def ok(self):
         return self.lib is not None and self.dev is not None
 
@@ -188,8 +190,13 @@ class _Nvml:
         out["pcie_gen"] = self._uint("nvmlDeviceGetCurrPcieLinkGeneration")        # drops at idle
         out["pcie_gen_max"] = self._uint("nvmlDeviceGetMaxPcieLinkGeneration")
         out["pcie_width"] = self._uint("nvmlDeviceGetCurrPcieLinkWidth")
-        rx = self._uint("nvmlDeviceGetPcieThroughput", ctypes.c_uint(1))                 # NVML_PCIE_UTIL_RX_BYTES, KB/s
-        tx = self._uint("nvmlDeviceGetPcieThroughput", ctypes.c_uint(0))
+        if self._pcie_tput_supported:
+            rx = self._uint("nvmlDeviceGetPcieThroughput", ctypes.c_uint(1))             # NVML_PCIE_UTIL_RX_BYTES, KB/s
+            tx = self._uint("nvmlDeviceGetPcieThroughput", ctypes.c_uint(0))
+            if rx is None and tx is None and out["pcie_gen"] is None and out["pcie_width"] is None:
+                self._pcie_tput_supported = False
+        else:
+            rx, tx = None, None
         out["pcie_rx_mb"] = rx / 1024.0 if rx is not None else None
         out["pcie_tx_mb"] = tx / 1024.0 if tx is not None else None
         out["sm_clock"] = self._uint("nvmlDeviceGetClockInfo", ctypes.c_uint(1))           # NVML_CLOCK_SM, MHz
