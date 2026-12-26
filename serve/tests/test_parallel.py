@@ -748,6 +748,19 @@ class ParallelService(ParallelCase):
         self.assertEqual(self.control_order([("gave way", 2800, True), ("half", 1200, True), ("new", 1300, False)]),
                          ["half", "new", "gave way"])
 
+    def test_three_way_comparable_and_yielded_lengths_do_not_deadlock(self):
+        """A yielded read (226K), an earlier intermediate waiter (135K), and a later <half waiter (101K) form a
+        3-way cycle under naive pairwise rules; FIFO among eligible waiters must always make progress."""
+        self.start(2)
+        self.assertEqual(
+            self.control_order([("medium", 135874, False), ("short", 101700, False), ("gave way", 226734, True)]),
+            ["short", "gave way", "medium"],
+        )
+        self.assertEqual(
+            self.control_order([("s1", 1000, False), ("s2", 900, False), ("s3", 1100, False)]),
+            ["s1", "s2", "s3"],
+        )
+
     def test_a_request_waiting_for_a_slot_leaves_the_control_lines(self):
         """Every slot is taken: the request waits for one without holding the control lines (a read that gave way
         waits in its slot for them), and runs once a slot frees."""

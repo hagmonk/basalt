@@ -185,24 +185,19 @@ class EngineSlots:
         way. Requests under half its length pass it; longer ones wait for it, so long reads do not take turns."""
         entry = [plen, int(after_epoch is not None), after_epoch]
 
-        def shorter() -> bool:      # a much shorter request waits (slot_cv held)
-            return any(e is not entry and e[0] * 2 <= plen for e in self.wait_lens)
+        def eligible(target) -> bool:   # not blocked by a much shorter waiter or an unpassable yielded read (slot_cv held)
+            tlen, tgw = target[0], target[1]
+            if any(x is not target and x[0] * 2 <= tlen for x in self.wait_lens):
+                return False
+            if not tgw and any(x[1] and x[0] < tlen * 2 for x in self.wait_lens):
+                return False
+            return True
 
-        def gave_way() -> bool:     # a read this request may not pass waits (slot_cv held)
-            return not entry[1] and any(e[1] and e[0] < plen * 2 for e in self.wait_lens)
-
-        def earlier() -> bool:      # FIFO among comparable-length eligible waiters (prevents lock-race inversion)
+        def my_turn() -> bool:          # FIFO among currently eligible waiters (always selects a winner, deadlock-free)
             for e in self.wait_lens:
-                if e is entry:
-                    return False
-                if entry[1] and not e[1]:
-                    continue        # a resuming read that gave way finishes before fresh comparable reads
-                if entry[0] * 2 <= e[0]:
-                    continue        # this request is much shorter and may pass e
-                if e[2] is not None and self.ctl_epoch <= e[2] and any(x is not e and x[0] * 2 <= e[0] for x in self.wait_lens):
-                    continue        # e is currently yielding for a shorter request
-                return True
-            return False
+                if eligible(e):
+                    return e is entry
+            return True
         with self.slot_cv:
             self.waiting += 1
             self.wait_lens.append(entry)
@@ -215,15 +210,17 @@ class EngineSlots:
                     # engine gone and not restarting: end now rather than wait for lines nobody will answer
                     raise EngineDied("the engine stopped while this request waited; it was not sent")
                 with self.slot_cv:
-                    turn = (after_epoch is None or self.ctl_epoch > after_epoch or not shorter()) and not earlier()
+                    turn = my_turn()
                 if turn and self.ctl.acquire(timeout=0.5):
                     # a much shorter waiting request goes first: a decoder asking again is not held behind long reads
                     with self.slot_cv:
-                        behind = shorter() or gave_way() or earlier()
+                        behind = not my_turn()
                     if self.alive() and not behind:
                         acquired = True
                         break
                     self.ctl.release()                  # died or restarting while acquiring, or another goes first
+                    with self.slot_cv:
+                        self.slot_cv.notify_all()
                     turn = False
                 if not turn:
                     with self.slot_cv:
