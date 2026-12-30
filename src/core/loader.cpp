@@ -97,6 +97,26 @@ uint64_t conv_unit(Conv c) {   // the bytes of one source element (of a block, f
     }
 }
 
+bool item_transforms(const LoadItem& it) { return it.conv != Conv::Copy || it.slice_stride > 0; }
+
+uint64_t item_unit(const LoadItem& it) {
+    return it.slice_stride > 0 ? (uint64_t) it.slice_stride : conv_unit(it.conv);
+}
+
+uint64_t item_out_bytes(const LoadItem& it, uint64_t in) {
+    return it.slice_stride > 0 ? (in / it.slice_stride) * it.slice_width : conv_out_bytes(it.conv, in);
+}
+
+void transform_item(const LoadItem& it, const uint8_t* src, uint64_t n, uint8_t* out) {
+    if (it.slice_stride > 0) {
+        const uint64_t rows = n / it.slice_stride;
+        for (uint64_t r = 0; r < rows; ++r)
+            std::memcpy(out + r * it.slice_width, src + r * it.slice_stride + it.slice_off, it.slice_width);
+        return;
+    }
+    convert(it.conv, src, n, out);
+}
+
 }  // namespace
 
 uint64_t conv_out_bytes(Conv conv, uint64_t in) {
@@ -176,12 +196,12 @@ int LoadPlan::file_fd(int fd, std::shared_ptr<const platform::OpenedFile> owner)
 
 void LoadPlan::add(LoadItem it) {
     if (it.bytes == 0) return;
-    if (it.count == LoadItem::kOut) it.count = conv_out_bytes(it.conv, it.bytes);
-    if (!items_.empty()) {
+    if (it.count == LoadItem::kOut) it.count = item_out_bytes(it, it.bytes);
+    if (!items_.empty() && it.slice_stride == 0) {
         LoadItem& p = items_.back();
-        const uint64_t out = conv_out_bytes(p.conv, p.bytes);
+        const uint64_t out = item_out_bytes(p, p.bytes);
         // only host items join: two device allocations that happen to touch are still two (one copy cannot span them)
-        const bool same_dst = p.host != nullptr && it.host != nullptr && p.host + out == it.host;
+        const bool same_dst = p.slice_stride == 0 && p.host != nullptr && it.host != nullptr && p.host + out == it.host;
         const bool same_src = p.from == nullptr && it.from == nullptr && p.file == it.file && p.off + p.bytes == it.off;
         if (same_src && same_dst && p.conv == it.conv && p.part == it.part && p.span == it.span && p.ready == it.ready) {
             p.bytes += it.bytes;
@@ -209,7 +229,8 @@ void LoadPlan::append_reusing(const LoadPlan& other) {
     // this plan's device reads by file and range: "path" or "fd:<n>", offset, bytes, conversion
     const auto key = [](const File& f, const LoadItem& it) {
         return (f.fd >= 0 ? "fd:" + std::to_string(f.fd) : f.path) + "@" + std::to_string(it.off) + "+" + std::to_string(it.bytes) +
-               "/" + std::to_string((int) it.conv);
+               "/" + std::to_string((int) it.conv) + ":" + std::to_string(it.slice_stride) + ":" +
+               std::to_string(it.slice_off) + ":" + std::to_string(it.slice_width);
     };
     std::map<std::string, std::pair<void*, int>> on_device;   // its destination and device
     steps_.insert(steps_.end(), other.steps_.begin(), other.steps_.end());
@@ -227,8 +248,9 @@ void LoadPlan::append_reusing(const LoadPlan& other) {
         }
         it.from = (const uint8_t*) found->second.first;
         it.from_device = found->second.second;
-        it.bytes = conv_out_bytes(it.conv, it.bytes);
+        it.bytes = item_out_bytes(it, it.bytes);
         it.conv = Conv::Copy;
+        it.slice_stride = it.slice_off = it.slice_width = 0;
         it.count = 0;
         add(it);
     }
@@ -316,7 +338,7 @@ std::vector<Mirror> mirrors(const std::vector<LoadItem>& items) {
     std::vector<size_t> run;
     for (size_t i = 0; i < items.size(); ++i) {
         const auto& it = items[i];
-        if (it.from || it.from_device >= 0 || it.conv != Conv::Copy || it.bytes == 0 || it.off > UINT64_MAX - it.bytes) continue;
+        if (it.from || it.from_device >= 0 || item_transforms(it) || it.bytes == 0 || it.off > UINT64_MAX - it.bytes) continue;
         if (it.dev) {
             gpu.emplace(std::make_pair(it.file, it.off), i);
             continue;
@@ -624,9 +646,14 @@ bool Loader::run(const LoadPlan& plan, std::string& err) {
     for (const LoadItem& it : items) {
         const bool file_src = it.from == nullptr;
         if ((it.host != nullptr) == (it.dev != nullptr)) { err = "load plan: an item needs one destination"; return false; }
-        if (it.from_device >= 0 && it.conv != Conv::Copy) { err = "load plan: a device source is copied as is"; return false; }
+        if (it.from_device >= 0 && item_transforms(it)) { err = "load plan: a device source is copied as is"; return false; }
         if (file_src && (it.file < 0 || it.file >= (int) handles.size())) { err = "load plan: an item names no file"; return false; }
-        if (it.bytes % conv_unit(it.conv) != 0) { err = "load plan: a converted range is not whole elements"; return false; }
+        if (it.slice_stride > 0 &&
+            (it.conv != Conv::Copy || it.slice_width == 0 || it.slice_off + it.slice_width > it.slice_stride)) {
+            err = "load plan: invalid 2D slice range";
+            return false;
+        }
+        if (it.bytes % item_unit(it) != 0) { err = "load plan: a converted range is not whole elements"; return false; }
         for (const int d : {it.dev != nullptr ? it.device : -1, it.from_device})
             if (d >= 0) {
                 any_dev = true;
@@ -642,7 +669,7 @@ bool Loader::run(const LoadPlan& plan, std::string& err) {
         if (it.from == nullptr) {
             // A mirrored host destination still needs RAM, but its device reads already count the file bytes.
             if (!it.host || !mirror[i].dst) plan_file_bytes += it.bytes;
-            if (it.host != nullptr) plan_host_bytes += conv_out_bytes(it.conv, it.bytes);
+            if (it.host != nullptr) plan_host_bytes += item_out_bytes(it, it.bytes);
         }
     }
     bool allow_direct = true;
@@ -670,7 +697,10 @@ bool Loader::run(const LoadPlan& plan, std::string& err) {
     for (size_t i = 0; i < items.size(); ++i) {
         if (items[i].host && mirror[i].dst) continue;   // its device tasks place and count this range
         // a converted range is read in smaller pieces: its staging holds the raw bytes and what they become
-        const uint64_t step = items[i].conv == Conv::Copy ? kChunk : kChunk / 4;
+        const bool xform = item_transforms(items[i]);
+        uint64_t step = xform ? kChunk / 4 : kChunk;
+        if (items[i].slice_stride > 0)
+            step = std::max<uint64_t>(items[i].slice_stride, (step / items[i].slice_stride) * items[i].slice_stride);
         const bool from_file = items[i].from == nullptr;
         auto* pending = items[i].ready && from_file && items[i].host ? &remaining[items[i].ready.get()] : nullptr;
         if (from_file && items[i].dev != nullptr) device_bytes += items[i].bytes;
@@ -680,7 +710,7 @@ bool Loader::run(const LoadPlan& plan, std::string& err) {
             if (pending) ++*pending;
             if (&tasks == &host_reads && i < last_card_item) early_ram = host_reads.size();
             piece = std::max(piece, tasks.back().len);
-            if (items[i].conv != Conv::Copy) out_piece = std::max(out_piece, conv_out_bytes(items[i].conv, tasks.back().len));
+            if (xform) out_piece = std::max(out_piece, item_out_bytes(items[i], tasks.back().len));
         }
     }
     // one card after the other, in the engine's card order (the main card, the current device, then the others by
@@ -836,8 +866,8 @@ bool Loader::run(const LoadPlan& plan, std::string& err) {
             const Task& t = tasks[ti];
             const LoadItem& it = items[t.item];
             if (&tasks == &rounds[0] && ti >= device_tasks && device_left.load() == 0) host_label(ti);
-            const uint64_t out_off = conv_out_bytes(it.conv, t.off);
-            const uint64_t out_len = conv_out_bytes(it.conv, t.len);
+            const uint64_t out_off = item_out_bytes(it, t.off);
+            const uint64_t out_len = item_out_bytes(it, t.len);
             const uint64_t pos = it.off + t.off;
 
             if (it.from_device >= 0) {   // device memory to host memory or to a device, on the source's stream
@@ -851,18 +881,18 @@ bool Loader::run(const LoadPlan& plan, std::string& err) {
                                                                  (size_t) t.len, ds->stream);
                 if (e != cudaSuccess) { fail(std::string("copy from device ") + std::to_string(it.from_device) + ": " + cudaGetErrorString(e)); break; }
             } else if (it.host != nullptr && it.from != nullptr) {   // host memory to host memory
-                convert(it.conv, it.from + t.off, t.len, it.host + out_off);
+                transform_item(it, it.from + t.off, t.len, it.host + out_off);
             } else if (it.host != nullptr) {
                 uint8_t* dst = it.host + out_off;
                 if (it.span && (dst = it.span->at(dst)) == nullptr) { fail("cannot allocate the host memory of a read"); break; }
                 const FileHandle& f = *handles[(size_t) it.file];
-                if (it.conv == Conv::Copy && pos % kAlign == 0 && (uintptr_t) dst % kAlign == 0 && t.len % kAlign == 0) {
+                if (!item_transforms(it) && pos % kAlign == 0 && (uintptr_t) dst % kAlign == 0 && t.len % kAlign == 0) {
                     if (!read_direct(f, dst, pos, t.len, m.buffered_bytes)) { fail("short read at file offset " + std::to_string(pos)); break; }
                 } else {
                     const int s = take_slot();
                     const uint8_t* src = read_staged(f, w.slot[s].raw, pos, t.len, m.buffered_bytes);
                     if (src == nullptr) { fail("short read at file offset " + std::to_string(pos)); break; }
-                    convert(it.conv, src, t.len, dst);
+                    transform_item(it, src, t.len, dst);
                 }
                 if (t.remaining && t.remaining->fetch_sub(1, std::memory_order_acq_rel) == 1) (*it.ready)();
             } else {
@@ -874,8 +904,8 @@ bool Loader::run(const LoadPlan& plan, std::string& err) {
                     src = read_staged(*handles[(size_t) it.file], w.slot[s].raw, pos, t.len, m.buffered_bytes);
                     if (src == nullptr) { fail("short read at file offset " + std::to_string(pos)); break; }
                 }
-                if (it.conv != Conv::Copy) {
-                    convert(it.conv, src, t.len, w.slot[s].out);
+                if (item_transforms(it)) {
+                    transform_item(it, src, t.len, w.slot[s].out);
                     src = w.slot[s].out;
                 }
                 const cudaError_t e = cudaSetDevice(it.device) != cudaSuccess

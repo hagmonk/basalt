@@ -421,8 +421,8 @@ void native_q4_0_mmvq(const void* weights, const void* x_q8_1, float* y,
         return !e || e[0] != '0';
     }();
     if (q40_stage_on && trunk_tma_on && sm121_q40_fast_enabled() &&
-        (ncols == 1 || ncols >= 6) &&
-        n_in <= 4096 && n_in % 512 == 0 && n_out >= 1024 && (n_out & 3) == 0 &&
+        (ncols == 1 || ncols >= 6 || (n_in % 1024 != 0 && ncols >= 2)) &&
+        n_in <= 4096 && n_in % 256 == 0 && n_out >= 512 && (n_out & 3) == 0 &&
         (reinterpret_cast<uintptr_t>(weights) & 15u) == 0) {
         validate_shape(n_in, std::min(ncols, 8), 32);
         validate_pointer(weights);
@@ -439,6 +439,10 @@ void native_q4_0_mmvq(const void* weights, const void* x_q8_1, float* y,
         } else {
             switch (ncols) {
             case 1: launch_pdl(native_q40_tma_fullk_exact_kernel<1>, grid, threads, smem, s, w, x, y, n_in, n_out); break;
+            case 2: launch_pdl(native_q40_tma_fullk_exact_kernel<2>, grid, threads, smem, s, w, x, y, n_in, n_out); break;
+            case 3: launch_pdl(native_q40_tma_fullk_exact_kernel<3>, grid, threads, smem, s, w, x, y, n_in, n_out); break;
+            case 4: launch_pdl(native_q40_tma_fullk_exact_kernel<4>, grid, threads, smem, s, w, x, y, n_in, n_out); break;
+            case 5: launch_pdl(native_q40_tma_fullk_exact_kernel<5>, grid, threads, smem, s, w, x, y, n_in, n_out); break;
             case 6: launch_pdl(native_q40_tma_fullk_exact_kernel<6>, grid, threads, smem, s, w, x, y, n_in, n_out); break;
             case 7: launch_pdl(native_q40_tma_fullk_exact_kernel<7>, grid, threads, smem, s, w, x, y, n_in, n_out); break;
             default: launch_pdl(native_q40_tma_fullk_exact_kernel<8>, grid, threads, smem, s, w, x, y, n_in, n_out); break;

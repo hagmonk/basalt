@@ -1,6 +1,7 @@
 // src/core/checkpoint_transfer.cpp - a conversation checkpoint's running state between the device and the host.
 #include "basalt/core/checkpoint_transfer.hpp"
 
+#include "basalt/core/cuda_fatal.hpp"
 #include "basalt/core/device_copy.hpp"
 #include "basalt/core/on_device.hpp"
 #include "basalt/core/ram_load.hpp"
@@ -27,6 +28,7 @@ void unlock_block(void* p) {
 }
 
 bool fail(std::string& error, const char* what, cudaError_t status) {
+    (void) note_sticky_cuda_error(status, "checkpoint_transfer");
     error = std::string("checkpoint transfer ") + what + ": " + cudaGetErrorString(status);
     return false;
 }
@@ -155,6 +157,17 @@ bool running_copy_in(const RunningState& rs, const uint8_t* host, std::string& e
 CheckpointDeferral::~CheckpointDeferral() { release(); }
 
 void CheckpointDeferral::release() {
+    if (gpu_left_running().load() || note_sticky_cuda_error(cudaPeekAtLastError(), "CheckpointDeferral::release")) {
+        spare_ = nullptr;
+        bounce_ = nullptr;
+        stream_ = nullptr;
+        snapshot_ = landed_ = nullptr;
+        cap_ = 0;
+        device_ = -1;
+        dst_ = nullptr;
+        tail_.clear();
+        return;
+    }
     const OnDevice on(device_);
     if (stream_) (void) cudaStreamSynchronize(stream_);
     if (landed_) cudaEventDestroy(landed_);
@@ -316,6 +329,7 @@ bool CheckpointDeferral::finish(std::string& error) {
     tail_.clear();
     dst_ = nullptr;
     if (c == cudaSuccess) return true;
+    (void) note_sticky_cuda_error(c, "CheckpointDeferral::finish");
     error = std::string("conversation checkpoint deferred copy: ") + cudaGetErrorString(c);
     return false;
 }
