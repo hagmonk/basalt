@@ -427,7 +427,7 @@ class ControlReaderTest(unittest.TestCase):
 class FakeAdmission:
     """The admission queue the batch path asks for room: always grants it here."""
 
-    def arrive(self):
+    def arrive(self, **kwargs):
         return 1
 
     def leave(self, ticket):

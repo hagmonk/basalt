@@ -1,4 +1,5 @@
 """Transport and output state owned by one launch of the resident engine."""
+import os
 import queue
 import subprocess
 import threading
@@ -17,12 +18,14 @@ FATAL_PREFIXES = ("ERR verify: timed out at layer ", "ERR verify batch: timed ou
 class EngineRun:
     """The reader holds only this run, even if a new child starts before the old pipe closes."""
 
-    def __init__(self, *, ended: bool):
+    def __init__(self, *, ended: bool, env: dict | None = None):
         self.proc = self.log = self.pump = self.err_pump = None
+        self.env = env
         self.wlock = threading.Lock()
         self._cleanup = threading.Lock()
         self._finished = set()
         self._retired = None
+        self.closing = False
         self.ended = ended
         self.silent_note = self.last_err = None
         self.info = {}
@@ -182,3 +185,12 @@ class EngineRun:
                 q.put(None)
             with slot_cv:
                 slot_cv.notify_all()
+            if not self.closing:
+                try:
+                    tp_size = int((self.env or os.environ).get("BASALT_TP_SIZE") or "1")
+                except ValueError:
+                    tp_size = 1
+                if tp_size > 1:
+                    print("[server] fatal: TP engine child exited unexpectedly; exiting for coupled TP supervisor restart",
+                          flush=True)
+                    os._exit(1)

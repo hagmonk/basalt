@@ -50,6 +50,10 @@ def page_routes(router, shared):
                                         "progress": pct / 100.0 if isinstance(pct, (int, float)) else None,
                                         "message": message},
                                   {"Retry-After": str(RETRY_AFTER_S)})
+            if getattr(shared, "health_loading_503", False) and not body["loaded"] and \
+                    not getattr(shown.engine, "unloaded", False):
+                return self._json(503, {**body, "status": "error", "message": "the engine is not running"},
+                                  {"Retry-After": str(RETRY_AFTER_S)})
             self._json(200, body)
 
         def _status(self):

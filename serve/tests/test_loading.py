@@ -405,6 +405,21 @@ class HealthWhileLoading(unittest.TestCase):
         self.assertFalse(body["loading"])
         self.assertNotIn("progress", body)
 
+    def test_a_crashed_loaded_engine_answers_503(self):
+        self.svc.start_load()
+        self.assertTrue(self.engine.entered.wait(5))
+        self.engine.go.set()
+        deadline = time.time() + 5
+        while not self.svc.loaded() and time.time() < deadline:
+            time.sleep(0.02)
+        self.assertEqual(self.health()[0], 200)
+        self.engine.up = False                              # resident engine died unexpectedly (unloaded remains False)
+        code, headers, body = self.health()
+        self.assertEqual(code, 503)
+        self.assertEqual(body["status"], "error")
+        self.assertFalse(body["loaded"])
+        self.assertTrue(headers.get(self.HEADER))
+
     def test_the_message_names_what_loads_now(self):
         self.svc.start_load()
         self.assertTrue(self.engine.entered.wait(5))
@@ -415,6 +430,57 @@ class HealthWhileLoading(unittest.TestCase):
         self.assertAlmostEqual(body["progress"], 0.07)
         self.engine.load_status = {"percent": 42, "gib": 12.3}                   # and its line for the weights
         self.assertEqual(self.health()[2]["message"], "loading the model's weights")
+
+
+class TensorParallelInitialLazyBootAndFailStop(unittest.TestCase):
+    """BASALT_TP_SIZE > 1 must allow the initial lazy=True boot via restart(tries=1), then fail-stop on later restarts."""
+
+    def test_tp2_allows_initial_lazy_boot_and_failstops_subsequent_restart(self):
+        import os
+        import sys
+        import tempfile
+        from unittest import mock
+        from serve.engine.process import ProcessEngine
+
+        fake = tempfile.NamedTemporaryFile("w", suffix=".py", delete=False)
+        try:
+            fake.write(
+                f"#!{sys.executable}\n"
+                "import sys\n"
+                "if '--fail-boot' in sys.argv:\n"
+                "    sys.exit(2)\n"
+                "print('INFO batch_slots=2', flush=True)\n"
+                "print('READY 4096 stop', flush=True)\n"
+                "for line in sys.stdin:\n"
+                "    if line.strip() == 'QUIT':\n"
+                "        break\n"
+            )
+            fake.close()
+            os.chmod(fake.name, 0o755)
+            env = {**os.environ, "BASALT_TP_SIZE": "2"}
+            eng = ProcessEngine(fake.name, [], env=env, lazy=True)
+            try:
+                self.assertEqual(eng.gen, 0)
+                eng.restart(tries=1)
+                self.assertEqual(eng.gen, 1)
+                self.assertTrue(eng.alive())
+                with mock.patch("os._exit", side_effect=SystemExit(1)) as mocked_exit:
+                    with self.assertRaises(SystemExit):
+                        eng.restart(tries=1)
+                    mocked_exit.assert_called_once_with(1)
+            finally:
+                eng.close()
+
+            eng_fail = ProcessEngine(fake.name, ["--fail-boot"], env=env, lazy=True)
+            with mock.patch("os._exit", side_effect=SystemExit(1)) as mocked_exit:
+                with self.assertRaises(SystemExit):
+                    eng_fail.restart(tries=1)
+                mocked_exit.assert_called_once_with(1)
+        finally:
+            try:
+                os.unlink(fake.name)
+            except OSError:
+                pass
 
 
 if __name__ == "__main__":

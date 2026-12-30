@@ -2,6 +2,7 @@
 `reasoning_content`, the answer in `content`, one or several `[TOOL_CALLS]name[ARGS]{json}` calls as `tool_calls` whole and
 streamed, the tool results of a follow-up turn in the prompt, tool_choice, and the effort mapping."""
 import json
+import os
 import threading
 import unittest
 import urllib.error
@@ -606,6 +607,19 @@ class Prompt(unittest.TestCase):
                                         tools=[t["function"] for t in TOOLS])
         self.assertLess(out.index("[AVAILABLE_TOOLS]"), out.index("[MODEL_SETTINGS]"))
         self.assertLess(out.index("[MODEL_SETTINGS]"), out.index("[INST]"))
+
+
+class Aliases(Base):
+    MSG = [{"role": "user", "content": "2+2?"}]
+
+    def test_model_aliases_listed_and_routable(self):
+        with mock.patch.dict(os.environ, {"BASALT_MODEL_ALIASES": "m5-alias-a, m5-alias-b"}):
+            self.serve(ANSWER)
+            with urllib.request.urlopen(self.base + "/v1/models", timeout=20) as r:
+                models = json.loads(r.read().decode())["data"]
+            self.assertEqual([m["id"] for m in models], ["m5", "m5-alias-a", "m5-alias-b"])
+            res = self.post({"model": "m5-alias-a", "messages": self.MSG})
+            self.assertEqual(res["choices"][0]["message"]["content"], "It is 4.")
 
 
 if __name__ == "__main__":

@@ -215,7 +215,7 @@ class ProcessEngine(EngineProgress, EngineControl, EngineSlots, EngineBatch, Eng
     def _start(self, *, lazy=False):
         engine_bin, args, cwd, log, env = self.spawn
         with self.slot_cv:
-            self._run = EngineRun(ended=True)
+            self._run = EngineRun(ended=True, env=env)
             self.batch = 0
         self.unloaded = lazy
         self.asleep = False              # its GPU state suspended by the driver (sleep/wake)
@@ -343,6 +343,7 @@ class ProcessEngine(EngineProgress, EngineControl, EngineSlots, EngineBatch, Eng
                 return None
 
     def _abort_start(self, *, kill) -> int | None:
+        self._run.closing = True
         self.ended = True
         status = None
         if self.proc is not None:
@@ -560,6 +561,16 @@ class ProcessEngine(EngineProgress, EngineControl, EngineSlots, EngineBatch, Eng
             self._restart(tries)
 
     def _restart(self, tries):
+        try:
+            tp_size = int((self.spawn[4] or os.environ).get("BASALT_TP_SIZE") or "1")
+        except ValueError:
+            tp_size = 1
+        if tp_size > 1:
+            if self.gen > 0:
+                print("[server] fatal: local single-rank engine restart is invalid with BASALT_TP_SIZE > 1; exiting for coupled TP supervisor restart",
+                      flush=True)
+                os._exit(1)
+            tries = 1  # Initial boot from lazy=True runs once; never retry locally without rank 1.
         # A solo start omits batch_slots and a full grant omits the reason for a reduction.
         info = {k: v for k, v in self.info.copy().items() if not k.startswith("batch_slots")}
         with self.slot_cv:
@@ -574,6 +585,10 @@ class ProcessEngine(EngineProgress, EngineControl, EngineSlots, EngineBatch, Eng
                         self.info.setdefault(key, value)
                     break
                 except EngineStartError as e:
+                    if tp_size > 1:
+                        print(f"[server] fatal: TP initial engine start failed ({e}); exiting for coupled TP supervisor restart",
+                              flush=True)
+                        os._exit(1)
                     if self.proc is None:               # the program could not be started: a retry cannot help
                         raise
                     try:
@@ -786,6 +801,7 @@ class ProcessEngine(EngineProgress, EngineControl, EngineSlots, EngineBatch, Eng
             self._close()
 
     def _close(self):
+        self._run.closing = True
         proc = self.proc
         if proc is None:
             return

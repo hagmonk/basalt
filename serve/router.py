@@ -28,6 +28,7 @@ from __future__ import annotations
 
 import collections
 import hashlib
+import os
 import threading
 import time
 
@@ -239,10 +240,17 @@ class Router(RouterQueue, RouterStatus):
     def models(self) -> list[dict]:
         """The rows listed by id. Pending and refused rows come from the config."""
         if self.registry is not None:
-            return [row for slot in self.registry.listed() for row in (
+            rows = [row for slot in self.registry.listed() for row in (
                 [self._row(svc) for svc in (slot.svc, *slot.views)] if slot.state == READY else
                 [self.registry.placeholder(slot, self.created), *self.registry.adapted_rows(slot, self.created)])]
-        return [self._row(svc) for svc in [*self.services, *self.adapted]]
+        else:
+            rows = [self._row(svc) for svc in [*self.services, *self.adapted]]
+        if len(rows) == 1:
+            raw = os.environ.get("BASALT_MODEL_ALIASES", "")
+            extra = [a.strip() for a in raw.replace(",", " ").split() if a.strip() and a.strip() != rows[0].get("id")]
+            for alias in dict.fromkeys(extra):
+                rows.append({**rows[0], "id": alias})
+        return rows
 
     def _row(self, svc) -> dict:
         model = svc.model_entry()
