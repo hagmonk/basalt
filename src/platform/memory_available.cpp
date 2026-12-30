@@ -3,9 +3,12 @@
 // RAM guard.
 #include "memory_internal.hpp"
 
+#include <chrono>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <limits>
+#include <mutex>
 #include <sstream>
 
 namespace basalt::platform {
@@ -206,6 +209,38 @@ bool read_host_available_memory(HostMemory& m, const std::string& meminfo_arg, c
                                 const std::string& cgroup_root_arg, const std::string& arcstats_arg,
                                 LoadMemorySample* sample = nullptr) {
     m = HostMemory{};
+    const bool cacheable = meminfo_arg.empty() && self_cgroup_arg.empty() && cgroup_root_arg.empty() &&
+                           arcstats_arg.empty() && sample == nullptr;
+    static const int64_t ttl_ms = []() -> int64_t {
+        if (const char* e = std::getenv("BASALT_MEMINFO_TTL_MS")) {
+            const long long v = std::strtoll(e, nullptr, 10);
+            return v > 0 ? (int64_t) v : 0;
+        }
+        return 100;
+    }();
+    struct CachedHostMem {
+        std::mutex mu;
+        HostMemory val{};
+        std::chrono::steady_clock::time_point expires{};
+        bool valid = false;
+    };
+    static CachedHostMem cache;
+    if (cacheable && ttl_ms > 0) {
+        const auto now = std::chrono::steady_clock::now();
+        std::lock_guard<std::mutex> lk(cache.mu);
+        if (cache.valid && now < cache.expires) {
+            m = cache.val;
+            return true;
+        }
+    }
+    const auto store_cache = [&](const HostMemory& hm) {
+        if (cacheable && ttl_ms > 0) {
+            std::lock_guard<std::mutex> lk(cache.mu);
+            cache.val = hm;
+            cache.expires = std::chrono::steady_clock::now() + std::chrono::milliseconds(ttl_ms);
+            cache.valid = true;
+        }
+    };
     const std::string meminfo = meminfo_arg.empty() ? basalt::platform::meminfo_path() : meminfo_arg;
     const std::string self_cgroup = self_cgroup_arg.empty() ? basalt::platform::self_cgroup_path() : self_cgroup_arg;
     const std::string cgroup_root = cgroup_root_arg.empty() ? basalt::platform::cgroup_root() : cgroup_root_arg;
@@ -215,6 +250,7 @@ bool read_host_available_memory(HostMemory& m, const std::string& meminfo_arg, c
         m = os_memory();
         if (m.available == 0) return false;
         if (sample) sample->host_available = m.physical().available;
+        store_cache(m);
         return true;
     }
     // MemAvailable includes reclaimable page cache, unlike _SC_AVPHYS_PAGES.
@@ -334,6 +370,7 @@ bool read_host_available_memory(HostMemory& m, const std::string& meminfo_arg, c
     }
     m.available = bytes;
     m.pinnable = std::min(m.host_pinnable, m.cgroup_available);
+    store_cache(m);
     return true;
 }
 
