@@ -222,7 +222,7 @@ struct GemmArgs {
     float* dst;
     uint16_t* dst_f16;
     int64_t ld_dst;
-    int n, w_cols, half, row_tiles;
+    int n, w_cols, half, row_tiles, swizzle_n;
     float gate_softcap, up_softcap;
     bool gelu;
     uint8_t* mx_codes;   // the plain product's squared-ReLU rows as MXFP8 planes (codes, then scales), in place of dst
@@ -394,8 +394,21 @@ __global__ __launch_bounds__(kThreads, W4 ? 2 : 1) void gemm_kernel(const GemmAr
     const int j = lo;
     const int nb = a.blk_off[j + 1] - a.blk_off[j];
     const int local = key - a.blk_off[j] * rt;
-    const int rb = local / nb;
-    const int tp = local - rb * nb;
+    int rb, tp;
+    if (W4 && a.swizzle_n > 0 && nb >= 2) {
+        const int sw = a.swizzle_n;
+        const int grp_sz = sw * nb;
+        const int grp = local / grp_sz;
+        const int r0 = grp * sw;
+        const int r_cnt = min(sw, rt - r0);
+        const int rem = local - grp * grp_sz;
+        const int stp = rem / r_cnt;
+        rb = r0 + rem - stp * r_cnt;
+        tp = (grp & 1) ? (nb - 1 - stp) : stp;
+    } else {
+        rb = local / nb;
+        tp = local - rb * nb;
+    }
     const int cnt = a.bounds[j + 1] - a.bounds[j];
     const int first = tp * BT;
     if (first >= cnt) return;
@@ -911,6 +924,16 @@ void run(const Product& p, void* stream) {
     a.w_cols = (int) p.w_cols;
     a.half = (int) (p.w_rows / 2);
     a.row_tiles = (int) (p.w_rows / kBR);
+    static const bool swiz_on = [] {
+        const char* e = std::getenv("MISTRAL5_PREFILL_SWIZ");
+        if (e && e[0] == '0') return false;
+        int d = 0, maj = 0, min = 0;
+        return cudaGetDevice(&d) == cudaSuccess &&
+               cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, d) == cudaSuccess &&
+               cudaDeviceGetAttribute(&min, cudaDevAttrComputeCapabilityMinor, d) == cudaSuccess &&
+               maj == 12 && min == 1;
+    }();
+    a.swizzle_n = (swiz_on && p.w_mxfp4 && p.n > 1 && p.blocks >= 4 && a.row_tiles >= 6) ? 8 : 0;
     a.gate_softcap = p.gate_softcap;
     a.up_softcap = p.up_softcap;
     a.gelu = p.gelu;

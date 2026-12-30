@@ -521,8 +521,20 @@ __global__ __launch_bounds__(kThreads, W4 ? 2 : 1) void gemm_kernel(const GemmAr
     if constexpr (W4) {
         const int nb = a.blk_off[j + 1] - a.blk_off[j];
         const int local = key - a.blk_off[j] * rt;
-        rb = local / nb;
-        tp = local - rb * nb;
+        if (a.swizzle_n > 0 && nb >= 2) {
+            const int sw = a.swizzle_n;
+            const int grp_sz = sw * nb;
+            const int grp = local / grp_sz;
+            const int r0 = grp * sw;
+            const int r_cnt = min(sw, rt - r0);
+            const int rem = local - grp * grp_sz;
+            const int stp = rem / r_cnt;
+            rb = r0 + rem - stp * r_cnt;
+            tp = (grp & 1) ? (nb - 1 - stp) : stp;
+        } else {
+            rb = local / nb;
+            tp = local - rb * nb;
+        }
     } else {
         tp = key - a.blk_off[j];
         rb = bx;
@@ -948,18 +960,11 @@ __global__ __launch_bounds__(kThreads, 2) void gemm_w4a4_kernel(const GemmArgs a
     const int key = (int) blockIdx.x;
     if (key >= a.blk_off[a.n] * rt) return;
     int j, rb, tp;
-    if (a.swizzle_n > 0 && a.n == 1) {
+    int nb, local;
+    if (a.n == 1) {
         j = 0;
-        const int nb = a.blk_off[1];
-        const int sw = a.swizzle_n;
-        const int grp_sz = sw * nb;
-        const int grp = key / grp_sz;
-        const int r0 = grp * sw;
-        const int r_cnt = min(sw, rt - r0);
-        const int rem = key - grp * grp_sz;
-        const int stp = rem / r_cnt;
-        rb = r0 + rem - stp * r_cnt;
-        tp = (grp & 1) ? (nb - 1 - stp) : stp;
+        nb = a.blk_off[1];
+        local = key;
     } else {
         int lo = 0, hi = a.n;
         while (hi - lo > 1) {
@@ -967,15 +972,25 @@ __global__ __launch_bounds__(kThreads, 2) void gemm_w4a4_kernel(const GemmArgs a
             if (a.blk_off[mid] * rt <= key) lo = mid; else hi = mid;
         }
         j = lo;
-        const int nb = a.blk_off[j + 1] - a.blk_off[j];
-        const int local = key - a.blk_off[j] * rt;
-        if constexpr (NeuronMajor && !ActNvfp4) {
-            tp = local / rt;
-            rb = local - tp * rt;
-        } else {
-            rb = local / nb;
-            tp = local - rb * nb;
-        }
+        nb = a.blk_off[j + 1] - a.blk_off[j];
+        local = key - a.blk_off[j] * rt;
+    }
+    if (a.swizzle_n > 0 && nb >= 2) {
+        const int sw = a.swizzle_n;
+        const int grp_sz = sw * nb;
+        const int grp = local / grp_sz;
+        const int r0 = grp * sw;
+        const int r_cnt = min(sw, rt - r0);
+        const int rem = local - grp * grp_sz;
+        const int stp = rem / r_cnt;
+        rb = r0 + rem - stp * r_cnt;
+        tp = (grp & 1) ? (nb - 1 - stp) : stp;
+    } else if constexpr (NeuronMajor && !ActNvfp4) {
+        tp = local / rt;
+        rb = local - tp * rt;
+    } else {
+        rb = local / nb;
+        tp = local - rb * nb;
     }
     const int cnt = a.bounds[j + 1] - a.bounds[j];
     const int first = tp * kBT;
@@ -1645,6 +1660,8 @@ void run_sm121_w4(const Product& p, void* stream) {
     if (swiz_on && (!p.w_mxfp4 || p.a_mxfp4 || p.nvfp4) && p.n == 1 && p.blocks >= 4 && a.row_tiles >= 16) {
         a.swizzle_n = 10;
         a.swizzle_blocks = p.blocks;
+    } else if (swiz_on && p.w_mxfp4 && p.n > 1 && p.blocks >= 4 && a.row_tiles >= 6) {
+        a.swizzle_n = 8;
     }
     a.gate_softcap = p.gate_softcap;
     a.up_softcap = p.up_softcap;
