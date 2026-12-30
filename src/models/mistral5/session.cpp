@@ -66,7 +66,7 @@ void lay_work(Work& w, const Geometry& g, int R, int64_t context, A&& a, bool ba
                          std::max({history, out, hidden / 2}) + records <= hidden;
     w.xa = f(hidden), w.xr = pack ? nullptr : f(hidden);
     if (!share) w.xf = f(hidden);
-    w.upd = overlay ? nullptr : f(hidden), w.routed = f(hidden);
+    w.upd = overlay ? nullptr : f(hidden + (share ? 0 : (int64_t) R * g.n_latent)), w.routed = f(hidden);
     auto temp = [&](int64_t n, float* reuse_row) { return share && n <= hidden ? reuse_row : f(n); };
     if (!share) w.hn = f(hidden);
     w.proj = (float*) a(std::max(proj, planes));
@@ -330,9 +330,12 @@ BatchScratch::~BatchScratch() {
     for (cudaEvent_t& e : stage_ev)
         if (e) cudaEventDestroy(e);
     shared.graphs.clear();
+    tp_graphs.clear();
+    dr.graphs.clear();
     for (void* p : bufs) cudaFree(p);
     if (io_h) cudaFreeHost(io_h);
     if (dr.io_h) cudaFreeHost(dr.io_h);
+    if (dr.lp_h) cudaFreeHost(dr.lp_h);
     if (row_kv_h) cudaFreeHost(row_kv_h);
     if (gseg_h) cudaFreeHost(gseg_h);
     if (seg_of_h) cudaFreeHost(seg_of_h);
@@ -391,8 +394,9 @@ bool batch_init(BatchScratch& b, const Geometry& g, int rows, int verify_rows, i
         err = "cannot pin the batch's picks";
         return false;
     }
-    if (mtp && cudaHostAlloc((void**) &b.dr.io_h, (size_t) (2 * kMaxDrafts + 1) * rows * 4, cudaHostAllocDefault) != cudaSuccess) {
-        b.dr.io_h = nullptr;
+    if (mtp && (cudaHostAlloc((void**) &b.dr.io_h, (size_t) (2 * kMaxDrafts + 1) * rows * 4, cudaHostAllocDefault) != cudaSuccess ||
+                cudaHostAlloc((void**) &b.dr.lp_h, (size_t) kMaxDrafts * rows * bk::kLogprobStride * 4, cudaHostAllocDefault) !=
+                    cudaSuccess)) {
         err = "cannot pin the batched drafter's staging";
         return false;
     }
@@ -569,8 +573,17 @@ int64_t Session::keys_of(int64_t last) const {
 bool Session::settle(int64_t pos, std::string& err) {
     if (m_.tp2()) return settle_tp2(pos, err);
     if (pos == 0) {   // a new conversation
+        if (m_.tp_leader()) {
+            TpHeader h{};
+            h.op = (uint8_t) TpOp::Settle;
+            h.slot = (uint16_t) slot_id_;
+            h.pos = 0;
+            if (!m_.tp_send(h, nullptr, 0, false, &err)) return false;
+        }
         batch_logits_ = nullptr;
         win_rows_ = 0;
+        win_inplace_ = false;
+        win_conv_inplace_ = false;
         mtp_next_ = 0;
         cudaMemsetAsync(gs_, 0, gs_floats_ * 4, stream_);
         cudaMemsetAsync(gconv_, 0, (size_t) g_.gdp_layers() * (g_.gdp.conv - 1) * g_.gdp.conv_cols() * 4, stream_);
@@ -589,6 +602,13 @@ bool Session::settle(int64_t pos, std::string& err) {
         err = "position " + std::to_string((long long) pos) + " is not reachable from the last window";
         return false;
     }
+    if (m_.tp_leader()) {
+        TpHeader h{};
+        h.op = (uint8_t) TpOp::Settle;
+        h.slot = (uint16_t) slot_id_;
+        h.pos = pos;
+        if (!m_.tp_send(h, nullptr, 0, false, &err)) return false;
+    }
     const int n = (int) kept;
     m_.experts()->settle_rows(win_row0_, n);
     const GdpShape& gs = g_.gdp;
@@ -597,7 +617,7 @@ bool Session::settle(int64_t pos, std::string& err) {
     const int64_t from = std::max(mtp_next_, win_pos_ - 1), to = win_pos_ + n - 1;   // [from, to)
     // For solo partial-acceptance windows, GDP state/conv commit uses disjoint buffers from mtp_history(w_, ...),
     // so overlap GDP commit on side_ beside mtp_history on stream_.
-    const bool fork = !win_inplace_ && n < win_rows_ && win_rows_ <= kRows && m_.mtp() && from < to &&
+    const bool fork = !m_.tp_active() && !win_inplace_ && n < win_rows_ && win_rows_ <= kRows && m_.mtp() && from < to &&
                       segs_.empty() && !m_.experts()->peer() && side_ && fork_ev_ && join_ev_;
     const cudaStream_t gst = fork ? side_ : stream_;
     struct DrainSide {
@@ -670,8 +690,8 @@ bool Session::settle(int64_t pos, std::string& err) {
     return true;
 }
 
-std::unique_ptr<model::ModelSession> make_session(Mistral5Model& model, std::string& err) {
-    auto s = std::make_unique<Session>(model);
+std::unique_ptr<model::ModelSession> make_session(Mistral5Model& model, std::string& err, int slot_id) {
+    auto s = std::make_unique<Session>(model, slot_id);
     if (!s->init(err)) return nullptr;
     return s;
 }

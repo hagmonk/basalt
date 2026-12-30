@@ -2,6 +2,7 @@
 // blocks' launches and the draw.
 #include "models/mistral5/session_internal.hpp"
 
+#include "basalt/core/cuda_fatal.hpp"
 #include "basalt/core/window_sync.hpp"
 #include "basalt/kernels/bf16_gemv.hpp"
 #include "basalt/kernels/expert_plan.hpp"
@@ -54,6 +55,7 @@ void Session::stage(Work& w, const int32_t* tokens, int rows, int64_t pos0) {
 bool Session::check(std::string& err) {
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {
+        (void) core::note_sticky_cuda_error(e, "mistral5 Session::check");
         err = std::string("CUDA: ") + cudaGetErrorString(e);
         return false;
     }
@@ -62,52 +64,87 @@ bool Session::check(std::string& err) {
 
 // A window of `rows` rows at pos0 (rows <= w_.R): its graph by shape, launched once its staging is out. `embeds`
 // (device rows) stand in for the tokens' embeddings, launched direct.
-bool Session::forward(const int32_t* tokens, int rows, int64_t pos0, int head, const float* embeds, std::string& err, int vhead) {
+bool Session::forward(const int32_t* tokens, int rows, int64_t pos0, int head, const float* embeds, std::string& err, int vhead,
+                      const float* host_embeds) {
     batch_logits_ = nullptr;
     TierExperts* ex = m_.experts();
     if (!ex->begin_window(stream_, err) || !ex->launch_peers(rows, err)) return false;
     stage(w_, tokens, rows, pos0);
     const int64_t keys = keys_of(pos0 + rows - 1);
+    const uint64_t key = single_window_graph_key(keys, ex->all_on_card(), head, rows, vhead, adapted_);
+    TpGraphMode gmode = TpGraphMode::Direct;
+    if (!embeds && m_.tp_graph_ok()) {
+        if (graphs_.find(key) != graphs_.end()) {
+            gmode = TpGraphMode::Replay;
+        } else if (direct_.insert(key).second || nocapture_.count(key) != 0) {
+            gmode = TpGraphMode::Direct;
+        } else {
+            gmode = TpGraphMode::CaptureAndLaunch;
+        }
+    }
+    if (m_.tp_leader()) {
+        TpHeader h{};
+        h.op = (uint8_t) TpOp::Forward;
+        h.flags = (uint8_t) gmode | (embeds ? 0x80u : 0u);
+        h.slot = (uint16_t) slot_id_;
+        h.aux = (uint32_t) rows;
+        h.pos = pos0;
+        h.key = key;
+        if (embeds) {
+            std::vector<float> tmp;
+            const float* src = host_embeds;
+            if (!src) {
+                tmp.resize((size_t) rows * g_.n_embd);
+                if (cudaStreamSynchronize(stream_) != cudaSuccess ||
+                    cudaMemcpy(tmp.data(), embeds, tmp.size() * sizeof(float), cudaMemcpyDeviceToHost) != cudaSuccess) {
+                    err = "cannot stage picture rows for TP worker";
+                    return false;
+                }
+                src = tmp.data();
+            }
+            if (!m_.tp_send(h, src, (size_t) rows * g_.n_embd * sizeof(float), false, &err)) return false;
+        } else {
+            int32_t tbuf[kSoloRows] = {};
+            if (tokens) std::copy(tokens, tokens + rows, tbuf);
+            if (!m_.tp_send(h, tbuf, (size_t) rows * sizeof(int32_t), false, &err)) return false;
+        }
+    }
     bool ok = true;
     try {
         const bk::PdlScope pdl(true, true);   // the window's kernels launch in the shadow of the ones before them
         if (embeds) {
             replicate_streams(embeds, rows, g_.n_embd, w_.streams, stream_);
             body(w_, rows, head, keys, true, -1, vhead);
+        } else if (gmode == TpGraphMode::Replay) {
+            ok = graphs_.find(key)->second.launch(stream_, err);
+        } else if (gmode == TpGraphMode::Direct) {   // a shape's first window runs direct, as does one whose graph found no device memory
+            embed_streams(m_.embedding(), w_.io, rows, g_.n_embd, w_.streams, stream_);
+            body(w_, rows, head, keys, true, -1, vhead);
         } else {
-            const uint64_t key = single_window_graph_key(keys, ex->all_on_card(), head, rows, vhead, adapted_);
-            auto it = graphs_.find(key);
-            if (it != graphs_.end()) {
-                ok = it->second.launch(stream_, err);
-            } else if (direct_.insert(key).second || nocapture_.count(key) != 0) {   // a shape's first window runs direct, as does one whose graph found no device memory
+            // Keep only the active keys bucket's captured graphs so dead past buckets never pin VRAM.
+            bool stale_bucket = false;
+            for (const auto& kv : graphs_)
+                if (single_window_graph_keys(kv.first) != keys) { stale_bucket = true; break; }
+            if (stale_bucket && cudaStreamSynchronize(stream_) == cudaSuccess) evict_graphs(keys);
+            core::CapturedGraph gr;
+            ok = gr.begin(stream_, err);
+            if (ok) {
                 embed_streams(m_.embedding(), w_.io, rows, g_.n_embd, w_.streams, stream_);
                 body(w_, rows, head, keys, true, -1, vhead);
-            } else {
-                // Keep only the active keys bucket's captured graphs so dead past buckets never pin VRAM.
-                bool stale_bucket = false;
-                for (const auto& kv : graphs_)
-                    if (single_window_graph_keys(kv.first) != keys) { stale_bucket = true; break; }
-                if (stale_bucket && cudaStreamSynchronize(stream_) == cudaSuccess) evict_graphs(keys);
-                core::CapturedGraph gr;
-                ok = gr.begin(stream_, err);
-                if (ok) {
-                    embed_streams(m_.embedding(), w_.io, rows, g_.n_embd, w_.streams, stream_);
-                    body(w_, rows, head, keys, true, -1, vhead);
-                    using Priority = core::CapturedGraph::Priority;
-                    ok = gr.end(stream_, err, Priority::Captured) && gr.launch(stream_, err);
-                }
-                if (ok) {
-                    graphs_.emplace(key, std::move(gr));
-                } else if (gr.status() == cudaErrorMemoryAllocation) {   // the graph found no device memory and nothing ran: run the window direct
-                    (void) cudaGetLastError();
-                    err.clear();
-                    (void) cudaStreamSynchronize(stream_);
-                    evict_graphs();
-                    nocapture_.insert(key);
-                    embed_streams(m_.embedding(), w_.io, rows, g_.n_embd, w_.streams, stream_);
-                    body(w_, rows, head, keys, true, -1, vhead);
-                    ok = true;
-                }
+                using Priority = core::CapturedGraph::Priority;
+                ok = gr.end(stream_, err, Priority::Captured) && gr.launch(stream_, err);
+            }
+            if (ok) {
+                graphs_.emplace(key, std::move(gr));
+            } else if (!m_.tp_active() && gr.status() == cudaErrorMemoryAllocation) {   // the graph found no device memory and nothing ran: run the window direct
+                (void) cudaGetLastError();
+                err.clear();
+                (void) cudaStreamSynchronize(stream_);
+                evict_graphs();
+                nocapture_.insert(key);
+                embed_streams(m_.embedding(), w_.io, rows, g_.n_embd, w_.streams, stream_);
+                body(w_, rows, head, keys, true, -1, vhead);
+                ok = true;
             }
         }
     } catch (const std::exception& e) {
@@ -483,8 +520,13 @@ bool Session::sdsa(Work& w, const SdsaWeights& s, const SdsaCache& c, const floa
     const bool att_mx8 = sdsa_attend_e4m3_cfg && !m_.flags().reproducible && allow_bf16_upd && !use_q8 && prompt_ != nullptr &&
                          m_.prefill_lt() && s.out.mx8_lt != nullptr && s.out.K % 128 == 0 && s.out.rows % 128 == 0 &&
                          rows >= 512 && c.fmt == KvFmt::Fp8 && (segs_.empty() || batch_prompt_) &&
-                         g_.n_head == 16 && g_.head_dim == 256 && !touched(w, At::Out) && !touched(w, At::OutAfter) &&
+                         g_.n_head >= 1 && g_.n_head <= kSdsaMaxHeads && g_.head_dim == 256 &&
+                         !touched(w, At::Out) && !touched(w, At::OutAfter) &&
                          prompt_->out_planes() != nullptr && prompt_->lt_scales() != nullptr;
+    static const bool tp_shard_idx = [] {
+        const char* e = std::getenv("MISTRAL5_TP_SHARD_IDX");
+        return !e || e[0] != '0';
+    }();
     uint8_t* att_ms = att_mx8 ? prompt_->lt_scales() : nullptr;
     const auto run_attend_rows = [&](const SdsaCache& att_sc, int g0, int gn) {
         if (att_mx8)
@@ -553,12 +595,27 @@ bool Session::sdsa(Work& w, const SdsaWeights& s, const SdsaCache& c, const floa
             for (int off = 0; off < nrows; off += u8_group) {
                 const int g0 = row0 + off;
                 const int gn = std::min(u8_group, nrows - off);
-                for (int r = 0; r < gn; r += u8_pass) {
-                    const int n = std::min(u8_pass, gn - r);
-                    int32_t* selected = w.sel + (size_t) r * g_.top_k;
-                    idx_scores_u8(w.qf + (size_t) (g0 + r) * H * g_.idx_dim, w.qw + (size_t) (g0 + r) * H,
-                                  pos + g0 + r, n, H, g_.top_k, idx_sc, kb, s8, kb, stream_);
-                    idx_topk_u8(s8, kb, pos + g0 + r, n, g_.top_k, kb, selected, stream_);
+                if (m_.tp_active() && tp_shard_idx && segs_.empty() && kb > g_.top_k && gn >= 64) {
+                    const int r_mid = (gn / 2) & ~31;
+                    const int rk_r0 = m_.tp_rank() == 0 ? 0 : r_mid;
+                    const int rk_end = m_.tp_rank() == 0 ? r_mid : gn;
+                    cudaMemsetAsync(w.sel, 0, (size_t) gn * g_.top_k * sizeof(int32_t), stream_);
+                    for (int r = rk_r0; r < rk_end; r += u8_pass) {
+                        const int n = std::min(u8_pass, rk_end - r);
+                        int32_t* selected = w.sel + (size_t) r * g_.top_k;
+                        idx_scores_u8(w.qf + (size_t) (g0 + r) * H * g_.idx_dim, w.qw + (size_t) (g0 + r) * H,
+                                      pos + g0 + r, n, H, g_.top_k, idx_sc, kb, s8, kb, stream_);
+                        idx_topk_u8(s8, kb, pos + g0 + r, n, g_.top_k, kb, selected, stream_);
+                    }
+                    m_.tp_all_reduce_i32(w.sel, (size_t) gn * g_.top_k, stream_);
+                } else {
+                    for (int r = 0; r < gn; r += u8_pass) {
+                        const int n = std::min(u8_pass, gn - r);
+                        int32_t* selected = w.sel + (size_t) r * g_.top_k;
+                        idx_scores_u8(w.qf + (size_t) (g0 + r) * H * g_.idx_dim, w.qw + (size_t) (g0 + r) * H,
+                                      pos + g0 + r, n, H, g_.top_k, idx_sc, kb, s8, kb, stream_);
+                        idx_topk_u8(s8, kb, pos + g0 + r, n, g_.top_k, kb, selected, stream_);
+                    }
                 }
                 prompt_->stage_kv_wait(stream_);
                 run_attend_rows(att_sc, g0, gn);
@@ -619,20 +676,45 @@ bool Session::sdsa(Work& w, const SdsaWeights& s, const SdsaCache& c, const floa
             void* const kc_scr = reinterpret_cast<uint8_t*>(w.scores) + kc_score_b;
             for (int g0 = 0; g0 < nr_panel; g0 += kgroup) {
                 const int gn = std::min(kgroup, nr_panel - g0);
-                for (int r0 = g0; r0 < g0 + gn; r0 += kc_g) {
-                    const int n = std::min(kc_g, g0 + gn - r0);
-                    for (int kc = 0; kc < kc_n; ++kc) {
-                        const int k0 = (int) ((int64_t) kc * k_chunk);
-                        const int kcnt = (int) std::min<int64_t>(k_chunk, pos_end - k0);
-                        const bool use_hi = k_panels_hi && k0 >= k_split;
-                        idx_panel_scores_kchunk(q_panels + (size_t) r0 * g_.idx_dim, w.qw + (size_t) r0 * H, pos + r0,
-                                                n, g_.top_k, use_hi ? k_panels_hi : k_panels, k0, kcnt, w.scores,
-                                                k_chunk, stream_, use_hi ? (int) k_split : 0);
-                        idx_topk_kchunk(w.scores, k_chunk, pos + r0, n, g_.top_k, (int) k_chunk, kc, kc_n, kc_scr,
-                                        stream_);
+                const int r_mid = (m_.tp_active() && tp_shard_idx && segs_.empty() && kb > g_.top_k && gn >= 2 * kc_g)
+                                      ? ((gn / (2 * kc_g)) * kc_g)
+                                      : 0;
+                if (r_mid >= kc_g && gn - r_mid >= kc_g) {
+                    const int rk_r0 = m_.tp_rank() == 0 ? g0 : (g0 + r_mid);
+                    const int rk_end = m_.tp_rank() == 0 ? (g0 + r_mid) : (g0 + gn);
+                    cudaMemsetAsync(w.sel, 0, (size_t) gn * g_.top_k * sizeof(int32_t), stream_);
+                    for (int r0 = rk_r0; r0 < rk_end; r0 += kc_g) {
+                        const int n = std::min(kc_g, rk_end - r0);
+                        for (int kc = 0; kc < kc_n; ++kc) {
+                            const int k0 = (int) ((int64_t) kc * k_chunk);
+                            const int kcnt = (int) std::min<int64_t>(k_chunk, pos_end - k0);
+                            const bool use_hi = k_panels_hi && k0 >= k_split;
+                            idx_panel_scores_kchunk(q_panels + (size_t) r0 * g_.idx_dim, w.qw + (size_t) r0 * H, pos + r0,
+                                                    n, g_.top_k, use_hi ? k_panels_hi : k_panels, k0, kcnt, w.scores,
+                                                    k_chunk, stream_, use_hi ? (int) k_split : 0);
+                            idx_topk_kchunk(w.scores, k_chunk, pos + r0, n, g_.top_k, (int) k_chunk, kc, kc_n, kc_scr,
+                                            stream_);
+                        }
+                        idx_topk_kchunk_merge(pos + r0, n, g_.top_k, (int) k_chunk, kc_n,
+                                              w.sel + (size_t) (r0 - g0) * g_.top_k, kc_scr, stream_);
                     }
-                    idx_topk_kchunk_merge(pos + r0, n, g_.top_k, (int) k_chunk, kc_n,
-                                          w.sel + (size_t) (r0 - g0) * g_.top_k, kc_scr, stream_);
+                    m_.tp_all_reduce_i32(w.sel, (size_t) gn * g_.top_k, stream_);
+                } else {
+                    for (int r0 = g0; r0 < g0 + gn; r0 += kc_g) {
+                        const int n = std::min(kc_g, g0 + gn - r0);
+                        for (int kc = 0; kc < kc_n; ++kc) {
+                            const int k0 = (int) ((int64_t) kc * k_chunk);
+                            const int kcnt = (int) std::min<int64_t>(k_chunk, pos_end - k0);
+                            const bool use_hi = k_panels_hi && k0 >= k_split;
+                            idx_panel_scores_kchunk(q_panels + (size_t) r0 * g_.idx_dim, w.qw + (size_t) r0 * H, pos + r0,
+                                                    n, g_.top_k, use_hi ? k_panels_hi : k_panels, k0, kcnt, w.scores,
+                                                    k_chunk, stream_, use_hi ? (int) k_split : 0);
+                            idx_topk_kchunk(w.scores, k_chunk, pos + r0, n, g_.top_k, (int) k_chunk, kc, kc_n, kc_scr,
+                                            stream_);
+                        }
+                        idx_topk_kchunk_merge(pos + r0, n, g_.top_k, (int) k_chunk, kc_n,
+                                              w.sel + (size_t) (r0 - g0) * g_.top_k, kc_scr, stream_);
+                    }
                 }
                 prompt_->stage_kv_wait(stream_);
                 run_attend_rows(att_sc, g0, gn);
@@ -643,9 +725,33 @@ bool Session::sdsa(Work& w, const SdsaWeights& s, const SdsaCache& c, const floa
         const int group = use_q8 ? pass : std::max(pass, w.pass / pass * pass);
         for (int g0 = start_row; g0 < row0 + nrows; g0 += group) {
             const int gn = std::min(group, row0 + nrows - g0);
-            for (int r0 = g0, n = 0; r0 < g0 + gn; r0 += n) {
-                n = std::min(pass, g0 + gn - r0);
+            const bool row_shard = !use_q8 && !screen && m_.tp_active() && tp_shard_idx && segs_.empty() &&
+                                   kb > g_.top_k && gn >= 64;
+            const int r_mid = row_shard ? ((gn / 2) & ~31) : 0;
+            const int loop_r0 = row_shard ? (m_.tp_rank() == 0 ? g0 : (g0 + r_mid)) : g0;
+            const int loop_end = row_shard ? (m_.tp_rank() == 0 ? (g0 + r_mid) : (g0 + gn)) : (g0 + gn);
+            if (row_shard) cudaMemsetAsync(w.sel, 0, (size_t) gn * g_.top_k * sizeof(int32_t), stream_);
+            for (int r0 = loop_r0, n = 0; r0 < loop_end; r0 += n) {
+                n = std::min(pass, loop_end - r0);
                 int32_t* selected = w.sel + (size_t) (r0 - g0) * g_.top_k;
+                if (use_q8 && m_.tp_active() && tp_shard_idx && segs_.empty() && kb > 8192 && g_.top_k <= 4096) {
+                    const int64_t kb_mid = ((kb / 2) + 63) & ~63LL;
+                    const int64_t k_start = m_.tp_rank() == 0 ? 0 : kb_mid;
+                    const int64_t k_cnt = m_.tp_rank() == 0 ? kb_mid : (kb - kb_mid);
+                    const size_t pack_floats = (size_t) n * 4 * (size_t) g_.top_k;
+                    if (k_cnt >= g_.top_k && pack_floats + (size_t) n * (size_t) k_cnt <= (size_t) w.score_cap) {
+                        float* pair_pack = scores;
+                        float* loc_scores = scores + pack_floats;
+                        idx_scores_range(w.qf + (size_t) r0 * H * g_.idx_dim, w.qw + (size_t) r0 * H, pos + r0, n, H,
+                                         g_.top_k, sc, k_start, k_cnt, loc_scores, k_cnt, stream_);
+                        idx_topk_range_pack(loc_scores, k_cnt, pos + r0, n, g_.top_k, k_start, k_cnt, m_.tp_rank(),
+                                            pair_pack, w.top_scr, stream_);
+                        m_.tp_all_reduce(pair_pack, pack_floats, stream_);
+                        idx_merge_topk_pairs(pair_pack, pos + r0, n, g_.top_k, selected, stream_);
+                        window_attend(r0, n, sc, kb, nullptr);
+                        continue;
+                    }
+                }
                 if (screen) {
                     // Group complete panels inside one attention launch. A declined group
                     // falls back to one ordinary pass, which always fits the score buffer.
@@ -680,6 +786,7 @@ bool Session::sdsa(Work& w, const SdsaWeights& s, const SdsaCache& c, const floa
                 idx_topk(scores, kb, pos + r0, n, g_.top_k, kb, selected, w.top_scr, stream_);
                 if (use_q8) window_attend(r0, n, sc, kb, nullptr);
             }
+            if (row_shard) m_.tp_all_reduce_i32(w.sel, (size_t) gn * g_.top_k, stream_);
             if (!use_q8) {   // a prompt chunk: a block per row, no chunk scratch
                 prompt_->stage_kv_wait(stream_);
                 run_attend_rows(att_sc, g0, gn);
@@ -815,6 +922,26 @@ void Session::moe_finish(Work& w, const MoeWeights& mw, int rows, bool ring, flo
     const int E = g_.n_embd, LT = g_.n_latent;
     const int k = w.prompt_rows(rows) ? g_.n_used : effective_moe_k(g_, mw.layer);
     if (w.prompt_rows(rows)) prompt_->cpu_merge(w.ex_rows, stream_);   // the pool's rows of a routed read
+    if (m_.tp_active() && w.prompt_rows(rows)) {
+        if ((ex_bf16 || out_bf16) && !m_.adapters()) {
+            auto* xb = reinterpret_cast<uint16_t*>(w.latn);
+            if (ex_bf16)
+                latent_sum_bf16_from_bf16(reinterpret_cast<const uint16_t*>(w.ex_rows), w.rw, rows, k, LT, xb, stream_);
+            else
+                latent_sum_bf16(w.ex_rows, w.rw, rows, k, LT, xb, stream_);
+            m_.tp_all_reduce_bf16(xb, (size_t) rows * LT, stream_);
+            rms_norm_bf16_rows(xb, mw.lat_norm, rows, LT, g_.rms_eps, xb, stream_);
+            prompt_->bf16_preq_out(mw.lat_up.w, E, LT, xb, rows, out, E, out_bf16, stream_);
+            return;
+        }
+        latent_sum(w.ex_rows, w.rw, rows, k, LT, w.latn, stream_);
+        m_.tp_all_reduce(w.latn, (size_t) rows * LT, stream_);
+        bk::rms_norm_rows(w.latn, mw.lat_norm, rows, LT, g_.rms_eps, w.latn, stream_);
+        bf16(w, mw.lat_up.w, E, LT, w.latn, rows, out, E);
+        adapt(w, {{At::LatUp, out}}, E, w.latn, rows, w.ad_zr);
+        adapt(w, {{At::LatUpAfter, out}}, E, out, rows, w.ad_zr);
+        return;
+    }
     if (!w.prompt_rows(rows) && ring && m_.experts()->off_card()) {
         m_.experts()->merge(mw.layer, rows, w.ex_rows, stream_, warm ? warm->w : nullptr,
                             warm ? (size_t) warm->rows * (size_t) (warm->K / 128) * 132 : 0);
@@ -912,14 +1039,15 @@ void Session::decode_own(Work& w, const MoeWeights& mw, int rows, const int32_t*
         return !e || e[0] != '0';
     }();
     const bool up_nm = ex.all_on_card() && ex.up_neuron_major();
-    if (a37_on && zs_mode == 3 && rows <= 24 && LT == 768 && g_.n_ff_exp == 4096 && g_.clamp == 16.f && cap_g == pairs) {
+    if (a37_on && zs_mode == 3 && rows <= 24 && LT == 768 && (g_.n_ff_exp == 4096 || g_.n_ff_exp == 2048) &&
+        g_.clamp == 16.f && cap_g == pairs) {
         zeroskip_a37_moe(w.ex_ptr, w.ex_wt_ptr, w.ex_start, w.ex_ng, w.ex_dst, w.ex_tok, pairs, w.exq, w.ex_scr,
-                         w.ex_act_ids, w.ex_act_cnt, w.ex_rows, stream_, up_nm);
+                         w.ex_act_ids, w.ex_act_cnt, w.ex_rows, stream_, up_nm, g_.n_ff_exp);
         return;
     }
     if (zs_mode == 3) {
         if (up_nm) {
-            zeroskip_up_nm(w.ex_ptr, w.ex_start, w.ex_ng, w.ex_tok, cap_g, pairs, w.exq, w.ex_scr, stream_);
+            zeroskip_up_nm(w.ex_ptr, w.ex_start, w.ex_ng, w.ex_tok, cap_g, pairs, w.exq, w.ex_scr, stream_, g_.n_ff_exp);
         } else {
             bk::NativeExpertLayout L = bk::native_expert_layout(39, 39, LT, g_.n_ff_exp);
             bk::native_expert_gateless(L, g_.clamp);
@@ -928,7 +1056,7 @@ void Session::decode_own(Work& w, const MoeWeights& mw, int rows, const int32_t*
             return;
         }
         zeroskip_relu2_down(w.ex_wt_ptr, w.ex_start, w.ex_ng, w.ex_dst, cap_g, pairs, g_.clamp, w.ex_scr,
-                            w.ex_act_ids, w.ex_act_cnt, w.ex_rows, stream_);
+                            w.ex_act_ids, w.ex_act_cnt, w.ex_rows, stream_, g_.n_ff_exp);
         return;
     }
     bk::NativeExpertLayout L = bk::native_expert_layout(39, 39, LT, g_.n_ff_exp);
@@ -959,13 +1087,14 @@ void Session::decode_own_fused(Work& w, const MoeWeights& mw, int rows, const in
         return !e || e[0] != '0';
     }();
     const bool up_nm = ex.all_on_card() && ex.up_neuron_major();
-    if (a37_on && zs_mode == 3 && rows <= 32 && LT == 768 && g_.n_ff_exp == 4096 && g_.clamp == 16.f && cap_g == pairs) {
+    if (a37_on && zs_mode == 3 && rows <= 32 && LT == 768 && (g_.n_ff_exp == 4096 || g_.n_ff_exp == 2048) &&
+        g_.clamp == 16.f && cap_g == pairs) {
         zeroskip_a37_moe_combine_q8(w.ex_ptr, w.ex_wt_ptr, w.ex_start, w.ex_ng, w.ex_dst, w.ex_tok, rows, k, w.exq, w.ex_scr,
-                                    w.ex_act_ids, w.ex_act_cnt, w.rw, mw.lat_norm, g_.rms_eps, w.exq, stream_, up_nm);
+                                    w.ex_act_ids, w.ex_act_cnt, w.rw, mw.lat_norm, g_.rms_eps, w.exq, stream_, up_nm, g_.n_ff_exp);
     } else {
         if (zs_mode == 3) {
             if (up_nm) {
-                zeroskip_up_nm(w.ex_ptr, w.ex_start, w.ex_ng, w.ex_tok, cap_g, pairs, w.exq, w.ex_scr, stream_);
+                zeroskip_up_nm(w.ex_ptr, w.ex_start, w.ex_ng, w.ex_tok, cap_g, pairs, w.exq, w.ex_scr, stream_, g_.n_ff_exp);
             } else {
                 bk::NativeExpertLayout L = bk::native_expert_layout(39, 39, LT, g_.n_ff_exp);
                 bk::native_expert_gateless(L, g_.clamp);
@@ -976,7 +1105,7 @@ void Session::decode_own_fused(Work& w, const MoeWeights& mw, int rows, const in
                 return;
             }
             zeroskip_relu2_down(w.ex_wt_ptr, w.ex_start, w.ex_ng, w.ex_dst, cap_g, pairs, g_.clamp, w.ex_scr,
-                                w.ex_act_ids, w.ex_act_cnt, w.ex_rows, stream_);
+                                w.ex_act_ids, w.ex_act_cnt, w.ex_rows, stream_, g_.n_ff_exp);
         } else {
             bk::NativeExpertLayout L = bk::native_expert_layout(39, 39, LT, g_.n_ff_exp);
             bk::native_expert_gateless(L, g_.clamp);
@@ -986,6 +1115,36 @@ void Session::decode_own_fused(Work& w, const MoeWeights& mw, int rows, const in
         latent_combine_q8(w.ex_rows, w.rw, rows, k, LT, mw.lat_norm, g_.rms_eps, w.exq, stream_);
     }
     bk::native_mxfp8_mmvq(mw.lat_up.mx8.w, w.exq, out, LT, g_.n_embd, rows, stream_);
+}
+
+void Session::decode_own_tp_sum(Work& w, const MoeWeights& mw, int rows, const int32_t* ids, float* lat_partial) {
+    const int LT = g_.n_latent;
+    const int k = effective_moe_k(g_, mw.layer);
+    TierExperts& ex = *m_.experts();
+    const int zs_mode = ex.all_on_card() ? ex.zeroskip_mode() : 0;
+    const int pairs = rows * k;
+    const int cap_g = std::min(pairs, g_.n_expert);
+    static const bool a37_on = [] {
+        const char* e = std::getenv("MISTRAL5_A37");
+        return !e || e[0] != '0';
+    }();
+    const bool up_nm = ex.all_on_card() && ex.up_neuron_major();
+    if (a37_on && zs_mode == 3 && rows <= 32 && LT == 768 && (g_.n_ff_exp == 4096 || g_.n_ff_exp == 2048) &&
+        g_.clamp == 16.f && cap_g == pairs) {
+        if (k == 10 && g_.n_expert == 512) {
+            moe_plan_q8(ids, rows, ex.tab(mw.layer), w.lat, w.exq, w.ex_ptr, w.ex_start, w.ex_ng, w.ex_dst, w.ex_tok, stream_,
+                        ex.wt_tab(mw.layer), w.ex_wt_ptr);
+        } else {
+            bk::native_quantize_q8_1(w.lat, w.exq, LT, rows, stream_);
+            bk::moe_plan(ids, rows, k, g_.n_expert, ex.tab(mw.layer), w.ex_ptr, w.ex_start, w.ex_ng, w.ex_dst, w.ex_tok, stream_,
+                         nullptr, nullptr, nullptr, ex.wt_tab(mw.layer), w.ex_wt_ptr);
+        }
+        zeroskip_a37_moe_sum(w.ex_ptr, w.ex_wt_ptr, w.ex_start, w.ex_ng, w.ex_dst, w.ex_tok, rows, k, w.exq, w.ex_scr,
+                             w.ex_act_ids, w.ex_act_cnt, w.rw, lat_partial, stream_, up_nm, g_.n_ff_exp);
+        return;
+    }
+    decode_own(w, mw, rows, ids);
+    latent_sum(w.ex_rows, w.rw, rows, k, LT, lat_partial, stream_);
 }
 
 // A window's squared ReLU in place, its q8_1 codes in w.xq for the product after it.
@@ -1125,6 +1284,11 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int o
         if (m_.adapters()) layer_ = b.b.mixer;
         if (b.b.kind == Kind::Mlp) {
             const bool u_bf16 = ffn(b, b.up, b.down, [] {});
+            if (m_.tp_active()) {
+                if (u_bf16) m_.tp_all_reduce_bf16(reinterpret_cast<uint16_t*>(w.upd), (size_t) rows * E, stream_);
+                else if (!w.prompt_rows(rows)) m_.tp_all_reduce_decode(w.upd, (size_t) rows * E, stream_);
+                else m_.tp_all_reduce(w.upd, (size_t) rows * E, stream_);
+            }
             pend = {w.upd, nullptr, b.ffn.write, b.ffn.retain, u_bf16};
             steer(bi);
             continue;
@@ -1137,11 +1301,13 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int o
                    cudaDeviceGetAttribute(&min, cudaDevAttrComputeCapabilityMinor, d) == cudaSuccess &&
                    maj == 12 && min == 1;
         }();
-        const bool side_finish = fork && moe_decode_fuse && b.moe.layer >= 0 && m_.experts()->all_on_card() &&
+        const bool side_finish = !m_.tp_active() && fork && moe_decode_fuse && b.moe.layer >= 0 && m_.experts()->all_on_card() &&
                                  b.moe.lat_up.mx8.w != nullptr && g_.n_latent == 768 && !w.prompt_rows(rows);
+        const bool tp_side_done = m_.tp_side_reduce_on() && fork && b.moe.layer >= 0 && m_.experts()->all_on_card() &&
+                                  !m_.adapters() && !w.prompt_rows(rows);
         // After sparse attention the card's experts can finish before the shared MLP. Collect
         // and project the routed rows on their own stream while the mixer writes its update.
-        const bool overlap = fork && b.moe.layer >= 0 && (b.b.kind == Kind::Sdsa || side_finish);
+        const bool overlap = !m_.tp_active() && fork && b.moe.layer >= 0 && (b.b.kind == Kind::Sdsa || side_finish);
         const auto finish = [&] {
             Mx8 warm;
             if (bi + 1 < blocks.size()) {
@@ -1200,7 +1366,7 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int o
         }
         // Keep synchronous when At::Up/At::Down adapters run: with inp_alias_, w.xf == w.xr == w.latn,
         // so mid()'s latent_combine(..., w.latn) would overwrite w.xf before adapted_mlp() reads it.
-        const bool scan_beside = !fork && b.b.kind == Kind::Gdp && prompt_->own_scan_bufs() &&
+        const bool scan_beside = !m_.tp_active() && !fork && b.b.kind == Kind::Gdp && prompt_->own_scan_bufs() &&
                                  !touched(w, At::Up) && !touched(w, At::Down);
         const bool block_k2 = use_k2 && b.moe.layer >= 0 && !scan_beside &&
                               (b.moe.sh_up.mx8_lt || (b.moe.sh_up.w && b.moe.sh_up.K % 512 == 0)) && b.moe.sh_down.mx8_lt &&
@@ -1237,10 +1403,30 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int o
                 std::swap(stream_, side_);
                 {
                     const bk::PdlScope pdl(true, true);
-                    if (route_first) decode_own(w, b.moe, rows, ids);
-                    else if (side_finish) {
+                    if (route_first) {
+                        decode_own(w, b.moe, rows, ids);
+                        if (m_.tp_active()) {
+                            if (m_.experts()->off_card()) m_.experts()->merge(b.moe.layer, rows, w.ex_rows, stream_, nullptr, 0);
+                            latent_sum(w.ex_rows, w.rw, rows, effective_moe_k(g_, b.moe.layer), g_.n_latent,
+                                       w.upd + (size_t) rows * E, stream_);
+                        }
+                    } else if (side_finish) {
                         const int32_t* fids = moe_route(w, b.moe, w.xr, rows, true);
                         decode_own_fused(w, b.moe, rows, fids, w.routed);
+                    } else if (tp_side_done) {
+                        const int32_t* fids = moe_route(w, b.moe, w.xr, rows, true);
+                        decode_own_tp_sum(w, b.moe, rows, fids, w.latn);
+                        m_.tp_side_all_reduce_decode(w.latn, (size_t) rows * g_.n_latent, stream_);
+                        bk::rms_norm_rows(w.latn, b.moe.lat_norm, rows, g_.n_latent, eps, w.lat, stream_);
+                        if (b.moe.lat_up.mx8.w) {
+                            bk::native_quantize_q8_1(w.lat, w.exq, g_.n_latent, rows, stream_);
+                            bk::native_mxfp8_mmvq(b.moe.lat_up.mx8.w, w.exq, w.routed, g_.n_latent, E, rows, stream_);
+                        } else {
+                            bf16(w, b.moe.lat_up.w, E, g_.n_latent, w.lat, rows, w.routed, E);
+                        }
+                    } else if (m_.tp_active()) {
+                        const int32_t* fids = moe_route(w, b.moe, w.xr, rows, true);
+                        decode_own_tp_sum(w, b.moe, rows, fids, w.upd + (size_t) rows * E);
                     } else moe_start(w, b.moe, w.xr, rows, true);
                     if (overlap && !side_finish) finish();
                 }
@@ -1257,6 +1443,11 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int o
         bool mixer_bf16 = false;
         if (b.b.kind == Kind::Gdp) mixer_bf16 = gdp(w, b, rows, window, xq != nullptr, bf16_streams, gdp_pre_lt);
         else mixer_bf16 = sdsa(w, b.sdsa, caches_[(size_t) b.state], w.xa, rows, pos, keys, w.upd, xq != nullptr, b.state, prompt_end, bf16_streams, sdsa_pre_mx8);
+        if (m_.tp_active()) {
+            if (mixer_bf16) m_.tp_all_reduce_bf16(reinterpret_cast<uint16_t*>(w.upd), (size_t) rows * E, stream_);
+            else if (!w.prompt_rows(rows)) m_.tp_all_reduce_decode(w.upd, (size_t) rows * E, stream_);
+            else m_.tp_all_reduce(w.upd, (size_t) rows * E, stream_);
+        }
         pend = {w.upd, nullptr, b.attn.write, b.attn.retain, mixer_bf16};
         if (b.moe.layer < 0) {
             steer(bi);
@@ -1273,6 +1464,7 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int o
                                       sh_rd, eps, rows, E, stream_);
             prompt_->mlp_bf16_lt(b.moe.sh_up, b.moe.sh_down, rows, sh_rd.out_mx_codes, sh_rd.out_mx_scales,
                                  reinterpret_cast<uint16_t*>(w.xa), stream_);
+            if (m_.tp_active()) m_.tp_all_reduce_bf16(reinterpret_cast<uint16_t*>(w.xa), (size_t) rows * E, stream_);
             pend_prev = pend;
             pend = {w.xa, w.routed, b.ffn.write, b.ffn.retain, true};
             continue;
@@ -1282,9 +1474,33 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int o
             if (scan_beside) finish();
         });
         if (fork) {
-            cudaStreamWaitEvent(stream_, join_ev_, 0);
-            if (overlap) bk::pdl_state().plain = 1;   // the next residual reads both streams
-            else finish();
+            if (m_.tp_active()) {
+                if (tp_side_done) {
+                    m_.tp_all_reduce_decode(w.upd, (size_t) rows * E, stream_);
+                    cudaStreamWaitEvent(stream_, join_ev_, 0);
+                    bk::pdl_state().plain = 1;
+                } else {
+                    cudaStreamWaitEvent(stream_, join_ev_, 0);
+                    float* lat_sum = w.upd + (size_t) rows * E;
+                    m_.tp_all_reduce_decode(w.upd, (size_t) rows * (E + g_.n_latent), stream_);
+                    bk::rms_norm_rows(lat_sum, b.moe.lat_norm, rows, g_.n_latent, eps, w.latn, stream_);
+                    if (b.moe.lat_up.mx8.w && !m_.adapters()) {
+                        bk::native_quantize_q8_1(w.latn, w.exq, g_.n_latent, rows, stream_);
+                        bk::native_mxfp8_mmvq(b.moe.lat_up.mx8.w, w.exq, w.routed, g_.n_latent, E, rows, stream_);
+                    } else {
+                        bf16(w, b.moe.lat_up.w, E, g_.n_latent, w.latn, rows, w.routed, E);
+                        adapt(w, {{At::LatUp, w.routed}}, E, w.latn, rows, w.ad_zr);
+                        adapt(w, {{At::LatUpAfter, w.routed}}, E, w.routed, rows, w.ad_zr);
+                    }
+                }
+            } else {
+                cudaStreamWaitEvent(stream_, join_ev_, 0);
+                if (overlap) bk::pdl_state().plain = 1;   // the next residual reads both streams
+                else finish();
+            }
+        } else if (m_.tp_active()) {
+            if (ffn_bf16) m_.tp_all_reduce_bf16(reinterpret_cast<uint16_t*>(w.upd), (size_t) rows * E, stream_);
+            else m_.tp_all_reduce(w.upd, (size_t) rows * E, stream_);
         }
         pend = {w.upd, w.routed, b.ffn.write, b.ffn.retain, ffn_bf16};
         steer(bi);
@@ -1307,26 +1523,39 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int o
     }
     if (!segs_.empty() && !batch_prompt_) {   // a batch window: each segment's taps to its session, every row's logits to the shared rows
         copy_rows_to_ptrs(w.hn, m_.batch().tap_row, rows, E, stream_);
-        if (head > 0) {
-            if (vhead && m_.vproxy() && m_.vhead_scratch() && bk::mx_vhead_supported(E, (int) m_.head().rows, rows)) {
-                bk::native_quantize_q8_1(w.hn, w.xq, E, rows, stream_);
-                bk::mx_vhead(m_.vproxy(), m_.head().w, w.xq, m_.batch().logits, E, (int) m_.head().rows, rows,
-                             m_.vhead_scratch(), stream_, nullptr, 0, vhead > 1 ? kVheadDepth : 0.0f);
-            } else {
-                mx8(w, m_.head(), w.hn, rows, m_.batch().logits);
-            }
-        }
+        if (head > 0) run_head(w, w.hn, rows, m_.batch().logits, vhead);
         return;
     }
     if (head == 0) return;
-    const float* x = hn + (size_t) (rows - head) * E;
-    if (!vhead) {
-        mx8(w, m_.head(), x, head, logits_);
+    run_head(w, hn + (size_t) (rows - head) * E, head, logits_, vhead);
+}
+
+void Session::run_head(Work& w, const float* hx, int rows, float* out_logits, int vhead) {
+    const int E = g_.n_embd, V = g_.n_vocab;
+    const int n_local = (int) m_.head().rows;
+    if (!m_.head_sharded()) {
+        if (vhead && m_.vproxy() && m_.vhead_scratch() && bk::mx_vhead_supported(E, n_local, rows)) {
+            bk::native_quantize_q8_1(hx, w.xq, E, rows, stream_);
+            bk::mx_vhead(m_.vproxy(), m_.head().w, w.xq, out_logits, E, n_local, rows, m_.vhead_scratch(), stream_,
+                         nullptr, 0, vhead > 1 ? kVheadDepth : 0.0f);
+        } else {
+            mx8(w, m_.head(), hx, rows, out_logits);
+        }
         return;
     }
-    bk::native_quantize_q8_1(x, w.xq, E, head, stream_);
-    bk::mx_vhead(m_.vproxy(), m_.head().w, w.xq, logits_, E, (int) m_.head().rows, head, m_.vhead_scratch(), stream_,
-                 nullptr, 0, vhead > 1 ? kVheadDepth : 0.0f);
+    if (vhead == 1 && m_.vproxy() && m_.vhead_scratch() && bk::mx_vhead_supported(E, n_local, rows)) {
+        bk::native_quantize_q8_1(hx, w.xq, E, rows, stream_);
+        bk::mx_vhead(m_.vproxy(), m_.head().w, w.xq, m_.head_local(), E, n_local, rows, m_.vhead_scratch(), stream_);
+        bk::mx_vhead_pack_topk64(m_.head_local(), n_local, rows, m_.tp_rank() * n_local, m_.tp_rank(), m_.vhead_pack(),
+                                 stream_);
+        m_.tp_all_reduce(m_.vhead_pack(), (size_t) rows * bk::kMxVheadPackFloatsPerCol, stream_);
+        if (out_logits) bk::mx_vhead_scatter_merged(m_.vhead_pack(), rows, V, out_logits, stream_);
+        return;
+    }
+    mx8(w, m_.head(), hx, rows, m_.head_local());
+    float* dst = out_logits ? out_logits : logits_;
+    bk::mx_head_pack_shard(m_.head_local(), n_local, rows, m_.tp_rank(), dst, stream_);
+    m_.tp_all_reduce(dst, (size_t) rows * (size_t) V, stream_);
 }
 
 bool Session::ensure_exact_logits(std::string& err) {
@@ -1336,7 +1565,16 @@ bool Session::ensure_exact_logits(std::string& err) {
         err = "the window's states are gone";
         return false;
     }
-    mx8(w_, m_.head(), tap_ + (size_t) (win_rows_ - head_rows_) * g_.n_embd, head_rows_, logits_);
+    if (m_.head_sharded() && m_.tp_leader()) {
+        TpHeader h{};
+        h.op = (uint8_t) TpOp::ExactHead;
+        h.flags = 0u;   // from_end = true
+        h.slot = (uint16_t) slot_id_;
+        h.aux = (uint32_t) head_rows_;
+        h.pos = 0;
+        if (!m_.tp_send(h, nullptr, 0, false, &err)) return false;
+    }
+    run_head(w_, tap_ + (size_t) (win_rows_ - head_rows_) * g_.n_embd, head_rows_, active_logits(), 0);
     head_exact_ = check(err) && cudaStreamSynchronize(stream_) == cudaSuccess;
     if (!head_exact_ && err.empty()) err = "the head failed";
     return head_exact_;

@@ -16,7 +16,7 @@ namespace basalt::models::mistral5 {
 // A single card can route short reads to the CPU pool. Keep that choice and its rounding intact.
 // On a peer placement, only pictures longer than the active decode window can share a pass.
 bool Session::prefill_image_groups() const {
-    return !m_.tp2() && m_.experts_off() && m_.tier() && !m_.tier()->peers().empty();
+    return !m_.tp2() && !m_.tp_active() && m_.experts_off() && m_.tier() && !m_.tier()->peers().empty();
 }
 
 model::Result Session::read_image_group(const model::PrefillImageSpan* images, int n_images,

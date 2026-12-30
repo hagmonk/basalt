@@ -871,7 +871,7 @@ constexpr int kACodeBytesW4A4 = kBT * 64;                  // 8192 B (128 tokens
 constexpr int kAScaleBytesW4A4 = kBT * 4;                // 512 B (128 tokens x 4 UE8M0)
 constexpr int kAStageW4A4 = kACodeBytesW4A4 + kAScaleBytesW4A4;  // 8704 B
 constexpr int kB4RowStride = 80;                         // 16B-aligned staging stride for 68-byte MXFP4 K=128 row
-constexpr int kB4StageAl = kBR * kB4RowStride;           // 10240 B (vs 8704 B for NeuronMajor)
+constexpr int kB4StageAl = kBR * kB4RowStride;           // aligned row-major B staging bytes
 constexpr int kSmemBytesW4A4 = kNS4 * (kAStageW4A4 + kB4Stage);       // 34816 B (NeuronMajor, 2 CTAs/SM)
 constexpr int kSmemBytesW4A4Al = kNS4 * (kAStageW4A4 + kB4StageAl);   // 37888 B (row-major 16B cp.async, 2 CTAs/SM)
 constexpr int kAStageW4Nv4 = kACodeBytesW4A4 + kBT * 8;               // 9216 B (128x64 codes + 128x8 ue4m3 scales)

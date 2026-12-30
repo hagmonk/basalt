@@ -11,6 +11,7 @@
 #include "models/mistral5/session_internal.hpp"
 
 #include "basalt/core/alloc_granule.hpp"
+#include "basalt/core/cuda_fatal.hpp"
 #include "basalt/core/expert_tier.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/loader.hpp"
@@ -141,10 +142,11 @@ core::ExpertTier::Reserve tier_reserve(const Sizing& sizing) {
 }
 
 uint64_t vhead_bytes(const Geometry& g, const std::vector<ExpertLayer>& experts, const Sizing& sizing,
-                     int expert_cache, uint64_t free, uint64_t reserve) {
-    if (experts.empty() || !basalt::kernels::mx_vhead_supported(g.n_embd, g.n_vocab, 1)) return 0;
+                     int expert_cache, uint64_t free, uint64_t reserve, int64_t head_rows_override) {
+    const int64_t head_rows = head_rows_override > 0 ? head_rows_override : g.n_vocab;
+    if (experts.empty() || !basalt::kernels::mx_vhead_supported(g.n_embd, head_rows, 1)) return 0;
     const uint64_t slot = sizing.slot, layers = experts.size();
-    const uint64_t bytes = basalt::kernels::mx_vproxy_bytes(g.n_embd, g.n_vocab) + basalt::kernels::mx_vhead_scratch_bytes();
+    const uint64_t bytes = basalt::kernels::mx_vproxy_bytes(g.n_embd, head_rows) + basalt::kernels::mx_vhead_scratch_bytes();
     uint64_t room = sizing.need + (uint64_t) g.n_used * layers * slot;   // the fewest slots the tier opens with
     if (expert_cache > 0) {   // a given count, with what the tier keeps free beside homes (the larger of its reserves)
         const uint64_t n = std::min<uint64_t>((uint64_t) expert_cache / layers, (uint64_t) g.n_expert);
@@ -157,6 +159,7 @@ uint64_t vhead_bytes(const Geometry& g, const std::vector<ExpertLayer>& experts,
 Mistral5Model::Mistral5Model() = default;
 
 Mistral5Model::~Mistral5Model() {
+    core::abort_if_sticky_cuda("~Mistral5Model");
     if (tp2_) {   // the second card's work on its own thread, then the first card's, then the pair's sync objects
         tp_abort_all();
         if (stream_[0]) cudaStreamSynchronize(stream_[0]);
@@ -193,6 +196,13 @@ Mistral5Model::~Mistral5Model() {
         return;
     }
     if (stream_[0]) cudaStreamSynchronize(stream_[0]);
+    if (tp_.is_leader()) {
+        TpHeader q{};
+        q.op = (uint8_t) TpOp::Quit;
+        (void) tp_send(q, nullptr, 0, true);
+    }
+    tp_side_.close();
+    tp_.close();
     batch_[0].reset();
     prompt_.reset();
     for (cudaEvent_t e : {fork_ev_[0], join_ev_[0]})
@@ -280,9 +290,80 @@ bool Mistral5Model::draft_vocab(std::string& err) {
     }
     dhead_[0] = {w, n, K};
     dmap_[0] = map;
+    dmap_host_ = std::move(ids);
     basalt::log::info("basalt mistral5", "draft head: %lld of %d tokens (%s, %.0f MiB)", (long long) n, V, path.c_str(),
                       (double) mx8_bytes(n, K) / 1048576.0);
     return true;
+}
+
+bool Mistral5Model::read_output_rows(const int32_t* ids, int64_t count, uint8_t* dst_dev, cudaStream_t stream,
+                                     std::string& err) const {
+    if (count <= 0) return true;
+    const int64_t rb = (int64_t) mx8_bytes(1, head_[0].K);
+    std::vector<uint8_t> tmp((size_t) count * (size_t) rb);
+    for (int64_t i = 0; i < count; ++i) {
+        const uint64_t off = output_file_off_ + (uint64_t) ids[i] * (uint64_t) rb;
+        uint8_t* dst = tmp.data() + (size_t) i * (size_t) rb;
+        int64_t got = 0;
+        while (got < rb) {
+            const int64_t n = platform::pread(fd_, dst + got, (size_t) (rb - got), off + (uint64_t) got);
+            if (n <= 0) {
+                err = "failed reading output row " + std::to_string(ids[i]) + " from model pack";
+                return false;
+            }
+            got += n;
+        }
+    }
+    const cudaError_t ce = stream ? cudaMemcpyAsync(dst_dev, tmp.data(), tmp.size(), cudaMemcpyHostToDevice, stream)
+                                  : cudaMemcpy(dst_dev, tmp.data(), tmp.size(), cudaMemcpyHostToDevice);
+    if (ce != cudaSuccess) {
+        err = std::string("failed copying output rows to device: ") + cudaGetErrorString(ce);
+        return false;
+    }
+    if (stream && cudaStreamSynchronize(stream) != cudaSuccess) {
+        err = "stream sync failed copying output rows";
+        return false;
+    }
+    return true;
+}
+
+bool Mistral5Model::tp_send(const TpHeader& h, const void* payload, size_t payload_bytes, bool wait_ack,
+                            std::string* err_out) {
+    if (!tp_.is_leader()) return true;
+    std::string err;
+    if (!tp_.send_raw(&h, sizeof(h), err)) {
+        if (err_out) *err_out = err;
+        return false;
+    }
+    if (payload_bytes > 0 && payload && !tp_.send_raw(payload, payload_bytes, err)) {
+        if (err_out) *err_out = err;
+        return false;
+    }
+    if (wait_ack) {
+        uint8_t ack = 0;
+        if (!tp_.recv_raw(&ack, 1, err) || ack != 1) {
+            if (err_out) *err_out = err.empty() ? "TP worker rank 1 reported failure" : err;
+            return false;
+        }
+    }
+    return true;
+}
+
+void Mistral5Model::tp_apply_draft_ctx(int64_t at, const int32_t* ids, int64_t k, void* stream) {
+    if (k <= 0 || !dhead_[0].w || !head_screen_[0] || !dmap_[0] || !dctx_host_ || !dctx_ids_[0]) return;
+    const int64_t rb = (int64_t) mx8_bytes(1, head_[0].K);
+    const cudaStream_t s = (cudaStream_t) stream;
+    std::copy(ids, ids + k, dctx_host_ + (at - dbase_));
+    cudaMemcpyAsync(dctx_ids_[0] + (at - dbase_), dctx_host_ + (at - dbase_), (size_t) k * 4, cudaMemcpyHostToDevice, s);
+    if (head_sharded_) {
+        std::string rerr;
+        if (!read_output_rows(ids, k, const_cast<uint8_t*>(dhead_[0].w) + at * rb, s, rerr))
+            basalt::log::warn("basalt mistral5", "draft_ctx read_output_rows: %s", rerr.c_str());
+    } else {
+        kernels::gather_rows(head_[0].w, rb, dctx_ids_[0] + (at - dbase_), k, const_cast<uint8_t*>(dhead_[0].w) + at * rb, s);
+    }
+    basalt::kernels::mx_screen_pack_rows(dhead_[0].w, (int) head_[0].K, dhead_[0].rows, at, k, head_screen_[0], s);
+    cudaMemcpyAsync(dmap_[0] + at, dctx_ids_[0] + (at - dbase_), (size_t) k * 4, cudaMemcpyDeviceToDevice, s);
 }
 
 void Mistral5Model::draft_ctx(const int32_t* prompt, int64_t n, int32_t pick, void* stream) {
@@ -297,15 +378,14 @@ void Mistral5Model::draft_ctx(const int32_t* prompt, int64_t n, int32_t pick, vo
     const int64_t at = dbase_ + dctx_.rows();
     const std::vector<int32_t> ids = dctx_.take(prompt ? 1 : kDraftCtxMin, 1);
     if (ids.empty()) return;
-    const int64_t k = (int64_t) ids.size(), rb = (int64_t) mx8_bytes(1, head_[0].K);
-    const cudaStream_t s = (cudaStream_t) stream;
-    // the rows first, then the map: a draft read in between scores a token's row as its old token, some token's own row
-    // staged in page-locked memory at the rows' own offset, so the copy never holds the host back
-    std::copy(ids.begin(), ids.end(), dctx_host_ + (at - dbase_));
-    cudaMemcpyAsync(dctx_ids_[0] + (at - dbase_), dctx_host_ + (at - dbase_), (size_t) k * 4, cudaMemcpyHostToDevice, s);
-    kernels::gather_rows(head_[0].w, rb, dctx_ids_[0] + (at - dbase_), k, const_cast<uint8_t*>(dhead_[0].w) + at * rb, s);
-    basalt::kernels::mx_screen_pack_rows(dhead_[0].w, (int) head_[0].K, dhead_[0].rows, at, k, head_screen_[0], s);
-    cudaMemcpyAsync(dmap_[0] + at, dctx_ids_[0] + (at - dbase_), (size_t) k * 4, cudaMemcpyDeviceToDevice, s);
+    if (tp_.is_leader()) {
+        TpHeader h{};
+        h.op = (uint8_t) TpOp::DraftCtx;
+        h.aux = (uint32_t) ids.size();
+        h.pos = at;
+        (void) tp_send(h, ids.data(), ids.size() * sizeof(int32_t), false);
+    }
+    tp_apply_draft_ctx(at, ids.data(), (int64_t) ids.size(), stream);
 }
 
 void* Mistral5Model::device_buf(uint64_t bytes, int rank) {
@@ -329,6 +409,7 @@ void* Mistral5Model::device_buf(uint64_t bytes, int rank) {
 }
 
 void* Mistral5Model::dense_buf(uint64_t bytes) {
+    if (!dense_arena_) return device_buf(bytes);
     const uint64_t aligned = (bytes + 255) & ~uint64_t(255);
     if (aligned > dense_arena_bytes_ - dense_at_) return nullptr;
     void* p = dense_arena_ + dense_at_;
@@ -337,34 +418,140 @@ void* Mistral5Model::dense_buf(uint64_t bytes) {
 }
 
 float* Mistral5Model::small(const std::string& name, uint64_t floats, core::LoadPlan& reads, int file, std::string& err) {
+    return small_slice(name, floats, 0, floats, reads, file, err);
+}
+
+float* Mistral5Model::small_slice(const std::string& name, uint64_t total_floats, uint64_t off_floats, uint64_t floats,
+                                  core::LoadPlan& reads, int file, std::string& err) {
     const TensorRef* t = pack_.find(name);
-    if (!t || t->type != kTypeF32 || t->bytes != floats * 4) {
-        err = name + (t ? " is not F32 of " + std::to_string(floats) + " values" : " is missing");
+    if (!t || t->type != kTypeF32 || t->bytes != total_floats * 4 || off_floats + floats > total_floats) {
+        err = name + (t ? " is not F32 of " + std::to_string(total_floats) + " values" : " is missing");
         return nullptr;
     }
-    void* p = dense_buf(t->bytes);
+    void* p = dense_buf(floats * 4);
     if (!p) {
         err = "out of device memory loading " + name;
         return nullptr;
     }
     core::LoadItem it;
     it.file = file;
-    it.off = t->offset;
-    it.bytes = t->bytes;
+    it.off = t->offset + off_floats * 4;
+    it.bytes = floats * 4;
     it.dev = p;
     it.device = device_;
     reads.add(it);
     return static_cast<float*>(p);
 }
 
+float* Mistral5Model::small_sections(const std::string& name, const std::vector<int64_t>& full_sec_rows, int64_t cols,
+                                     core::LoadPlan& reads, int file, std::string& err) {
+    const int tp = tp_cfg_.active() ? tp_cfg_.tp_size : 1;
+    const int rk = tp_cfg_.active() ? tp_cfg_.tp_rank : 0;
+    int64_t full_rows = 0, local_rows = 0;
+    for (int64_t sr : full_sec_rows) {
+        if (sr % tp != 0) {
+            err = name + ": section rows not divisible by TP size";
+            return nullptr;
+        }
+        full_rows += sr;
+        local_rows += sr / tp;
+    }
+    const TensorRef* t = pack_.find(name);
+    if (!t || t->type != kTypeF32 || t->bytes != (uint64_t) (full_rows * cols * 4)) {
+        err = name + (t ? " is not F32 of " + std::to_string(full_rows * cols) + " values" : " is missing");
+        return nullptr;
+    }
+    uint8_t* p = static_cast<uint8_t*>(dense_buf((uint64_t) (local_rows * cols * 4)));
+    if (!p) {
+        err = "out of device memory loading " + name;
+        return nullptr;
+    }
+    uint64_t f_off = t->offset, d_off = 0;
+    for (int64_t sr : full_sec_rows) {
+        const uint64_t sec_full_b = (uint64_t) (sr * cols * 4);
+        const uint64_t sec_part_b = sec_full_b / (uint64_t) tp;
+        core::LoadItem it;
+        it.file = file;
+        it.off = f_off + (uint64_t) rk * sec_part_b;
+        it.bytes = sec_part_b;
+        it.dev = p + d_off;
+        it.device = device_;
+        reads.add(it);
+        f_off += sec_full_b;
+        d_off += sec_part_b;
+    }
+    return reinterpret_cast<float*>(p);
+}
+
 bool Mistral5Model::mx8(const std::string& name, int64_t rows, int64_t K, core::LoadPlan& reads, int file, Mx8& m,
                         std::string& err) {
+    return mx8_sections(name, {rows}, {false}, K, reads, file, m, err);
+}
+
+bool Mistral5Model::mx8_sections(const std::string& name, const std::vector<int64_t>& full_sec_rows,
+                                 const std::vector<bool>& slice_sec, int64_t K, core::LoadPlan& reads, int file,
+                                 Mx8& m, std::string& err) {
+    const int tp = tp_cfg_.active() ? tp_cfg_.tp_size : 1;
+    const int rk = tp_cfg_.active() ? tp_cfg_.tp_rank : 0;
+    int64_t full_rows = 0, local_rows = 0;
+    for (size_t i = 0; i < full_sec_rows.size(); ++i) {
+        const int64_t sr = full_sec_rows[i];
+        const bool sl = tp > 1 && i < slice_sec.size() && slice_sec[i];
+        if (sl && sr % tp != 0) {
+            err = name + ": section rows not divisible by TP size";
+            return false;
+        }
+        full_rows += sr;
+        local_rows += sl ? sr / tp : sr;
+    }
     const TensorRef* t = pack_.find(name);
-    if (!t || t->type != kTypeMxfp8 || K % 128 || rows % 16 || t->bytes != mx8_bytes(rows, K)) {
-        err = name + (t ? " is not MXFP8 [" + std::to_string(rows) + "][" + std::to_string(K) + "]" : " is missing");
+    if (!t || t->type != kTypeMxfp8 || K % 128 || local_rows % 16 || t->bytes != mx8_bytes(full_rows, K)) {
+        err = name + (t ? " is not MXFP8 [" + std::to_string(full_rows) + "][" + std::to_string(K) + "]" : " is missing");
         return false;
     }
-    void* p = dense_buf(t->bytes);
+    const uint64_t local_b = mx8_bytes(local_rows, K);
+    uint8_t* p = static_cast<uint8_t*>(dense_buf(local_b));
+    if (!p) {
+        err = "out of device memory loading " + name;
+        return false;
+    }
+    uint64_t f_off = t->offset, d_off = 0;
+    for (size_t i = 0; i < full_sec_rows.size(); ++i) {
+        const int64_t sr = full_sec_rows[i];
+        const bool sl = tp > 1 && i < slice_sec.size() && slice_sec[i];
+        const uint64_t sec_full_b = mx8_bytes(sr, K);
+        const uint64_t sec_part_b = sl ? sec_full_b / (uint64_t) tp : sec_full_b;
+        core::LoadItem it;
+        it.file = file;
+        it.off = f_off + (sl ? (uint64_t) rk * sec_part_b : 0);
+        it.bytes = sec_part_b;
+        it.dev = p + d_off;
+        it.device = device_;
+        reads.add(it);
+        f_off += sec_full_b;
+        d_off += sec_part_b;
+    }
+    m = {p, local_rows, K};
+    weight_bytes_ += local_b;
+    return true;
+}
+
+bool Mistral5Model::mx8_kslice(const std::string& name, int64_t rows, int64_t full_K, core::LoadPlan& reads, int file,
+                               Mx8& m, std::string& err) {
+    const int tp = tp_cfg_.active() ? tp_cfg_.tp_size : 1;
+    const int rk = tp_cfg_.active() ? tp_cfg_.tp_rank : 0;
+    if (full_K % (128 * tp) != 0) {
+        err = name + ": K=" + std::to_string(full_K) + " not divisible by 128 * TP";
+        return false;
+    }
+    const int64_t local_K = full_K / tp;
+    const TensorRef* t = pack_.find(name);
+    if (!t || t->type != kTypeMxfp8 || rows % 16 || t->bytes != mx8_bytes(rows, full_K)) {
+        err = name + (t ? " is not MXFP8 [" + std::to_string(rows) + "][" + std::to_string(full_K) + "]" : " is missing");
+        return false;
+    }
+    const uint64_t local_b = mx8_bytes(rows, local_K);
+    uint8_t* p = static_cast<uint8_t*>(dense_buf(local_b));
     if (!p) {
         err = "out of device memory loading " + name;
         return false;
@@ -375,9 +562,16 @@ bool Mistral5Model::mx8(const std::string& name, int64_t rows, int64_t K, core::
     it.bytes = t->bytes;
     it.dev = p;
     it.device = device_;
+    if (tp > 1) {
+        const uint32_t full_rb = (uint32_t) mx8_bytes(1, full_K);
+        const uint32_t part_rb = full_rb / (uint32_t) tp;
+        it.slice_stride = full_rb;
+        it.slice_off = (uint32_t) rk * part_rb;
+        it.slice_width = part_rb;
+    }
     reads.add(it);
-    m = {static_cast<const uint8_t*>(p), rows, K};
-    weight_bytes_ += t->bytes;
+    m = {p, rows, local_K};
+    weight_bytes_ += local_b;
     return true;
 }
 
@@ -405,6 +599,49 @@ bool Mistral5Model::bf16(const std::string& name, int64_t rows, int64_t K, core:
     return true;
 }
 
+bool Mistral5Model::bf16_sections(const std::string& name, const std::vector<int64_t>& full_sec_rows, int64_t K,
+                                  core::LoadPlan& reads, int file, Bf16& m, std::string& err) {
+    const int tp = tp_cfg_.active() ? tp_cfg_.tp_size : 1;
+    const int rk = tp_cfg_.active() ? tp_cfg_.tp_rank : 0;
+    int64_t full_rows = 0, local_rows = 0;
+    for (int64_t sr : full_sec_rows) {
+        if (sr % tp != 0) {
+            err = name + ": section rows not divisible by TP size";
+            return false;
+        }
+        full_rows += sr;
+        local_rows += sr / tp;
+    }
+    const TensorRef* t = pack_.find(name);
+    if (!t || t->type != kTypeBF16 || t->bytes != (uint64_t) full_rows * K * 2) {
+        err = name + (t ? " is not BF16 [" + std::to_string(full_rows) + "][" + std::to_string(K) + "]" : " is missing");
+        return false;
+    }
+    const uint64_t local_b = (uint64_t) local_rows * K * 2;
+    uint8_t* p = static_cast<uint8_t*>(dense_buf(local_b));
+    if (!p) {
+        err = "out of device memory loading " + name;
+        return false;
+    }
+    uint64_t f_off = t->offset, d_off = 0;
+    for (int64_t sr : full_sec_rows) {
+        const uint64_t sec_full_b = (uint64_t) sr * K * 2;
+        const uint64_t sec_part_b = sec_full_b / (uint64_t) tp;
+        core::LoadItem it;
+        it.file = file;
+        it.off = f_off + (uint64_t) rk * sec_part_b;
+        it.bytes = sec_part_b;
+        it.dev = p + d_off;
+        it.device = device_;
+        reads.add(it);
+        f_off += sec_full_b;
+        d_off += sec_part_b;
+    }
+    m = {reinterpret_cast<const uint16_t*>(p), local_rows, K, {}};
+    weight_bytes_ += local_b;
+    return true;
+}
+
 bool Mistral5Model::ports(const std::string& b, const char* port, core::LoadPlan& reads, int file, Ports& p, std::string& err) {
     const std::string n = b + port;
     return (p.read = small(n + "_read", kStreams, reads, file, err)) && (p.write = small(n + "_write", kStreams, reads, file, err)) &&
@@ -413,9 +650,10 @@ bool Mistral5Model::ports(const std::string& b, const char* port, core::LoadPlan
 
 bool Mistral5Model::sdsa(const std::string& b, core::LoadPlan& reads, int file, SdsaWeights& w, std::string& err) {
     const Geometry& g = pack_.geo;
-    const int64_t E = g.n_embd, qd = (int64_t) g.n_head * g.head_dim;
+    const int64_t E = g.n_embd, full_qd = (int64_t) full_geo_.n_head * g.head_dim;
     const int64_t kw_rows = ((int64_t) g.idx_dim + g.idx_heads + 15) / 16 * 16;
-    return mx8(b + "attn_qkv", qd + 2 * g.head_dim, E, reads, file, w.qkv, err) && mx8(b + "attn_out", E, qd, reads, file, w.out, err) &&
+    return mx8_sections(b + "attn_qkv", {full_qd, g.head_dim, g.head_dim}, {true, false, false}, E, reads, file, w.qkv, err) &&
+           mx8_kslice(b + "attn_out", E, full_qd, reads, file, w.out, err) &&
            mx8(b + "idx_q", (int64_t) g.idx_heads * g.idx_dim, E, reads, file, w.idx_q, err) &&
            bf16(b + "idx_kw", kw_rows, E, reads, file, w.idx_kw, err) &&
            (w.q_norm = small(b + "idx_q_norm", (uint64_t) E, reads, file, err)) &&
@@ -429,13 +667,14 @@ bool Mistral5Model::moe(const std::string& b, int layer, core::LoadPlan& reads, 
     const int64_t E = g.n_embd, LT = g.n_latent;
     w.layer = layer;
     const TensorRef* up = pack_.find(b + "shexp_up");
-    const int64_t sf = up && up->shape.size() == 2 ? (int64_t) up->shape[1] : 0;
+    const int64_t full_sf = up && up->shape.size() == 2 ? (int64_t) up->shape[1] : 0;
     return (w.norm = small(b + "moe_norm", (uint64_t) E, reads, file, err)) &&
            (w.bias = small(b + "moe_router_bias", (uint64_t) g.n_expert, reads, file, err)) &&
            (w.lat_norm = small(b + "moe_lat_norm", (uint64_t) LT, reads, file, err)) &&
            bf16(b + "moe_router", g.n_expert, E, reads, file, w.router, err) &&
            bf16(b + "moe_lat_down", LT, E, reads, file, w.lat_down, err) && bf16(b + "moe_lat_up", E, LT, reads, file, w.lat_up, err) &&
-           mx8(b + "shexp_up", sf, E, reads, file, w.sh_up, err) && mx8(b + "shexp_down", E, sf, reads, file, w.sh_down, err);
+           mx8_sections(b + "shexp_up", {full_sf}, {true}, E, reads, file, w.sh_up, err) &&
+           mx8_kslice(b + "shexp_down", E, full_sf, reads, file, w.sh_down, err);
 }
 
 model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan& reads,
@@ -444,8 +683,11 @@ model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan&
     std::string err;
     const std::string& path = req.paths.front();
     if (!open_pack(path, pack_, err)) return {model::Status::Error, "mistral5: " + err};
+    tp_cfg_ = core::TensorTpConfig::from_env();
+    full_geo_ = pack_.geo;
     if (!req.adapters.empty()) {   // read before any weight moves
-        if (req.gpus.mode == program::GpuMode::Tensor) return {model::Status::Error, core::refuse_settings(kNoAdapters)};
+        if (req.gpus.mode == program::GpuMode::Tensor || tp_cfg_.active())
+            return {model::Status::Error, core::refuse_settings(kNoAdapters)};
         if (!bank_.read(adapter_places(pack_.geo), req.adapters, err)) return {model::Status::Error, core::refuse_settings("--adapter: " + err)};
         pack_.geo.adapter_rank = std::max(1, bank_.max_rank());
     }
@@ -455,12 +697,34 @@ model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan&
     if (pack_.geo.mtp_layers == 0 || req.spec < 2) pack_.experts.resize((size_t) pack_.geo.n_moe);
     cudaGetDevice(&device_);
     kv_ = req.kv == "int8" ? KvFmt::Int8 : KvFmt::Fp8;
+    auto fail = [&](const std::string& e) { return model::Result{model::Status::Error, "mistral5: " + e}; };
+    if (tp_cfg_.active()) {
+        if (tp_cfg_.tp_size != 2 || (tp_cfg_.tp_rank != 0 && tp_cfg_.tp_rank != 1))
+            return fail("BASALT_TP_SIZE only supports 2 ranks (rank 0 or 1)");
+        if (req.gpus.cards.size() > 1)
+            return fail("BASALT_TP_SIZE=2 cannot be combined with --gpu-mode peer or --gpu-mode tensor");
+        if (req.mmap_experts)
+            return {model::Status::Error, core::refuse_settings("--mmap-experts is not supported with BASALT_TP_SIZE=2")};
+        if (req.kv_host_vmm)
+            return {model::Status::Error, core::refuse_settings("--kv-resident host is not supported with BASALT_TP_SIZE=2")};
+        if (full_geo_.gdp.heads % 8 != 0 || full_geo_.n_head % 2 != 0 || (full_geo_.n_ff / 2) % 128 != 0 ||
+            full_geo_.n_ff_exp % 256 != 0)
+            return fail("model geometry is not divisible for TP=2");
+        for (const ExpertLayer& el : pack_.experts)
+            if (el.blob_bytes != (uint64_t) full_geo_.n_ff_exp * (full_geo_.n_latent / 32) * 17 +
+                                     (uint64_t) full_geo_.n_latent * (full_geo_.n_ff_exp / 32) * 17)
+                return fail("experts.layout: a blob is not an MXFP4 [up | down] expert of the geometry");
+        pack_.geo.gdp.heads /= 2;
+        pack_.geo.n_head /= 2;
+        pack_.geo.n_ff /= 2;
+        pack_.geo.n_ff_exp /= 2;
+        for (ExpertLayer& el : pack_.experts) el.blob_bytes /= 2;
+    }
     kv_host_vmm_ = req.kv_host_vmm && core::vmm::host_granularity() > 0;
     if (req.kv_host_vmm && !kv_host_vmm_)
         basalt::log::warn("basalt mistral5", "--kv-resident host requested, but host NUMA VMM is unavailable; using VRAM KV cells");
     const Geometry& g = pack_.geo;
     local_geo_ = g;
-    auto fail = [&](const std::string& e) { return model::Result{model::Status::Error, "mistral5: " + e}; };
     const bool tensor = req.gpus.cards.size() > 1 && req.gpus.mode == program::GpuMode::Tensor;
     if (req.gpus.cards.size() > 1 && req.gpus.mode != program::GpuMode::Peer && !tensor)
         return fail("a second card runs in --gpu-mode peer or --gpu-mode tensor");
@@ -500,7 +764,8 @@ model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan&
         reads.add(it);
     }
     // Pack all dense weights into one 256-byte-aligned arena to avoid per-tensor 2 MiB CUDA allocation rounding.
-    {
+    // Under distributed TP=2, dense weights are sharded per rank so each tensor allocates its local slice directly.
+    if (!tp_cfg_.active()) {
         const bool want_mtp = g.mtp_layers > 0 && req.spec >= 2;
         std::string missing;
         dense_arena_bytes_ = dense_weight_bytes(pack_, want_mtp, missing);
@@ -509,12 +774,25 @@ model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan&
         if (!dense_arena_) return fail("out of device memory for dense weights");
         dense_at_ = 0;
     }
-    if (!mx8("output", V, E, reads, file, head_[0], err) ||
+    const char* shard_head_env = std::getenv("MISTRAL5_TP_SHARD_HEAD");
+    head_sharded_ = tp_cfg_.active() && tp_cfg_.tp_size == 2 && (V % 32 == 0) &&
+                    (!shard_head_env || shard_head_env[0] != '0');
+    if (const TensorRef* ot = pack_.find("output")) output_file_off_ = ot->offset;
+    const bool head_ok = head_sharded_ ? mx8_sections("output", {V}, {true}, E, reads, file, head_[0], err)
+                                       : mx8("output", V, E, reads, file, head_[0], err);
+    if (!head_ok ||
         !(output_norm_[0] = small("output_norm", (uint64_t) E, reads, file, err)) ||
         !(readout_[0] = small("readout", kStreams, reads, file, err)))
         return fail(err);
+    if (head_sharded_) {
+        basalt::log::info("basalt mistral5", "TP=2 vocab-parallel head: rank %d owns [%lld, %lld) of %lld rows",
+                          tp_cfg_.tp_rank, (long long) (tp_cfg_.tp_rank * head_[0].rows),
+                          (long long) ((tp_cfg_.tp_rank + 1) * head_[0].rows), (long long) V);
+    }
 
     const GdpShape& gs = g.gdp;
+    const GdpShape& fgs = full_geo_.gdp;
+    const int rk = tp_cfg_.active() ? tp_cfg_.tp_rank : 0;
     int n_gdp = 0, n_sdsa = 0;
     blocks_[0].assign(g.blocks.size(), BlockWeights{});
     for (size_t i = 0; i < g.blocks.size(); ++i) {
@@ -524,7 +802,8 @@ model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan&
         auto S = [&](const std::string& n, uint64_t f) { return small(b + n, f, reads, file, err); };
         if (w.b.kind == Kind::Mlp) {
             if (!(w.ffn_norm = S("ffn_norm", (uint64_t) E)) || !ports(b, "ffn", reads, file, w.ffn, err) ||
-                !mx8(b + "ffn_up", g.n_ff, E, reads, file, w.up, err) || !mx8(b + "ffn_down", E, g.n_ff, reads, file, w.down, err))
+                !mx8_sections(b + "ffn_up", {full_geo_.n_ff}, {true}, E, reads, file, w.up, err) ||
+                !mx8_kslice(b + "ffn_down", E, full_geo_.n_ff, reads, file, w.down, err))
                 return fail(err);
             continue;
         }
@@ -532,11 +811,17 @@ model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan&
         if (w.b.kind == Kind::Gdp) {
             w.state = n_gdp++;
             GdpWeights& d = w.gdp;
-            const int64_t in_rows = gs.conv_cols() + gs.out_cols();
-            if (!mx8(b + "gdp_in", in_rows, E, reads, file, d.in, err) || !mx8(b + "gdp_out", E, gs.out_cols(), reads, file, d.out, err) ||
-                !bf16(b + "gdp_ab", (int64_t) gs.heads * (1 + gs.n), E, reads, file, d.ab, err) ||
-                !(d.conv = S("gdp_conv", (uint64_t) gs.conv_cols() * gs.conv)) || !(d.a_log = S("gdp_a_log", (uint64_t) gs.heads)) ||
-                !(d.dt_bias = S("gdp_dt_bias", (uint64_t) gs.heads)) || !(d.norm = S("gdp_norm", (uint64_t) gs.out_cols())))
+            if (!mx8_sections(b + "gdp_in", {fgs.q_cols(), fgs.k_cols(), fgs.v_cols(), fgs.out_cols()},
+                              {true, true, true, true}, E, reads, file, d.in, err) ||
+                !mx8_kslice(b + "gdp_out", E, fgs.out_cols(), reads, file, d.out, err) ||
+                !bf16_sections(b + "gdp_ab", {(int64_t) fgs.heads, (int64_t) fgs.heads * fgs.n}, E, reads, file, d.ab, err) ||
+                !(d.conv = small_sections(b + "gdp_conv", {fgs.q_cols(), fgs.k_cols(), fgs.v_cols()}, gs.conv, reads, file, err)) ||
+                !(d.a_log = small_slice(b + "gdp_a_log", (uint64_t) fgs.heads, (uint64_t) rk * gs.heads,
+                                        (uint64_t) gs.heads, reads, file, err)) ||
+                !(d.dt_bias = small_slice(b + "gdp_dt_bias", (uint64_t) fgs.heads, (uint64_t) rk * gs.heads,
+                                          (uint64_t) gs.heads, reads, file, err)) ||
+                !(d.norm = small_slice(b + "gdp_norm", (uint64_t) fgs.out_cols(), (uint64_t) rk * gs.out_cols(),
+                                       (uint64_t) gs.out_cols(), reads, file, err)))
                 return fail(err);
         } else {
             w.state = n_sdsa++;
@@ -548,6 +833,7 @@ model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan&
                 return fail(err);
         }
     }
+    window_cap_ = req.spec >= 2 ? std::min(req.spec, kRows) : 1;
     // the MTP block: drafts with --spec 2 or more
     if (g.mtp_layers > 0 && req.spec >= 2) {
         MtpWeights& m = mtp_w_[0];
@@ -571,10 +857,15 @@ model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan&
         const int cap = (!req.reproducible && req.spec >= 4 && g.mtp_depth >= 3 && extend_drafts > 3)
                             ? std::min(extend_drafts, kMaxDrafts)
                             : std::min({req.spec - 1, g.mtp_depth, 3});
-        drafts_ = std::min(cap, kMaxDrafts);
+        drafts_ = std::min({req.spec - 1, g.mtp_depth, cap, kMaxDrafts});
+        window_cap_ = std::clamp(req.spec, drafts_ + 1, kRows);
         if (!draft_vocab(err)) return fail(err);
+        if (head_sharded_ && !dmap_[0]) {
+            // --draft-vocab none with vocab-parallel output: keep a local copy for MTP drafting so drafting stays 0-network.
+            if (!mx8("output", V, E, reads, file, dhead_[0], err)) return fail(err);
+        }
         // the drafts pick from the draft head through a 2-bit copy of its rows: the rows near the copy's best scored exactly
-        const int64_t dv = dmap_[0] ? dhead_[0].rows : V;
+        const int64_t dv = draft_head().rows;
         if (!basalt::kernels::mx_screen_supported((int) E) ||
             !(head_screen_[0] = (uint8_t*) device_buf(basalt::kernels::mx_screen_bytes((int) E, dv))))
             return fail("the draft head's 2-bit copy: " + std::to_string(basalt::kernels::mx_screen_bytes((int) E, dv) >> 20) + " MiB");
@@ -586,7 +877,7 @@ model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan&
             return fail("experts.layout: a blob is not an MXFP4 [up | down] expert of the geometry");
 
     // [vision] the encoder's weights in page-locked RAM; an encode borrows its buffers from the expert tier's slots
-    if (req.vision) {
+    if (req.vision && !tp_cfg_.is_worker()) {
         if (!g.vision) return fail("--vision: the pack has no image encoder");
         if (!vis_.stage(pack_, fd_, err, platform::ram_reserve())) return fail("vision: " + err);
         basalt::log::info("basalt mistral5", "image encoder: %.2f GiB staged in page-locked RAM, a picture takes %.2f GiB of the card "
@@ -625,12 +916,20 @@ model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan&
         return {model::Status::Error, core::refuse_settings(models::context_room_refusal(want, need + reserved, reserved, free_b))};
     ctx_ = want;
     // the verify head's 2-bit copy (mx_vhead), before the tier takes the card
-    if (vhead_bytes(g, pack_.experts, sz, req.expert_cache, free_b, (uint64_t) reserve.mib * kMiB) > 0) {
-        const size_t pb = basalt::kernels::mx_vproxy_bytes((int) E, V);
+    const int64_t head_rows = head_[0].rows;
+    if (vhead_bytes(g, pack_.experts, sz, req.expert_cache, free_b, (uint64_t) reserve.mib * kMiB, head_rows) > 0) {
+        const size_t pb = basalt::kernels::mx_vproxy_bytes((int) E, head_rows);
         vproxy_[0] = static_cast<uint8_t*>(device_buf(pb));
         vhead_scr_ = vproxy_[0] ? device_buf(basalt::kernels::mx_vhead_scratch_bytes()) : nullptr;
         if (!vhead_scr_) return fail("the verify head's 2-bit copy: " + std::to_string(pb >> 20) + " MiB");
-        basalt::log::info("basalt mistral5", "verify head: a 2-bit copy of its %lld rows, %.0f MiB", (long long) V, (double) pb / (double) kMiB);
+        basalt::log::info("basalt mistral5", "verify head: a 2-bit copy of its %lld rows, %.0f MiB", (long long) head_rows, (double) pb / (double) kMiB);
+    }
+    if (head_sharded_) {
+        const size_t pack_b = (size_t) window_rows() * (size_t) basalt::kernels::kMxVheadPackFloatsPerCol * sizeof(float);
+        const size_t loc_b = (size_t) window_rows() * (size_t) head_rows * sizeof(float);
+        vhead_pack_ = static_cast<float*>(device_buf(pack_b));
+        head_local_ = static_cast<float*>(device_buf(loc_b));
+        if (!vhead_pack_ || !head_local_) return fail("out of device memory for TP=2 sharded head buffers");
     }
     if (!open_tier(req, sz, reads, err)) return fail(err);
     uint64_t on_card = 0;
@@ -661,12 +960,15 @@ bool Mistral5Model::open_tier(const model::LoadRequest& req, const Sizing& sizin
     s.top_k = g.n_used;
     s.n_embd = g.n_latent;
     s.n_ff = g.n_ff_exp;
+    s.tp_size = tp_cfg_.active() ? tp_cfg_.tp_size : 1;
+    s.tp_rank = tp_cfg_.active() ? tp_cfg_.tp_rank : 0;
     for (const ExpertLayer& el : pack_.experts) {
         core::ExpertTierSpec::Layer lay;
         lay.gu_type = el.gu_type;
         lay.d_type = el.d_type;
         lay.offset = el.offset;
         lay.blob_bytes = el.blob_bytes;
+        lay.file_blob_bytes = tp_cfg_.active() ? el.blob_bytes * (uint64_t) tp_cfg_.tp_size : el.blob_bytes;
         lay.relu2 = g.clamp;
         s.layers.push_back(lay);
     }
@@ -724,7 +1026,9 @@ bool Mistral5Model::open_tier(const model::LoadRequest& req, const Sizing& sizin
     // On SM121 single-GPU (non-reproducible), zeroskip_down.cu repacks permanent homes in-place into
     // neuron-major MXFP4 (both W_up and W_down), so keep pack row-major layout during tier load.
     const bool sm121_zeroskip = [&] {
-        if (req.reproducible || req.gpus.cards.size() > 1 || g.n_latent != 768 || g.n_ff_exp != 4096) return false;
+        if (req.reproducible || req.gpus.cards.size() > 1 || g.n_latent != 768 ||
+            (g.n_ff_exp != 4096 && g.n_ff_exp != 2048))
+            return false;
         cudaDeviceProp prop{};
         if (cudaGetDeviceProperties(&prop, device_) != cudaSuccess || prop.major != 12 || prop.minor != 1) return false;
         const char* ze = std::getenv("MISTRAL5_ZEROSKIP_DOWN");
@@ -821,8 +1125,13 @@ model::Result Mistral5Model::attach(const model::LoadRequest& req, std::vector<s
                           (double) prompt_reserve_bytes_ / 1048576.0, max_off, max_off == 1 ? "" : "s");
     }
     if (dmap_[0]) {   // the head's rows are on the card now
-        kernels::gather_rows(head_[0].w, (int64_t) mx8_bytes(1, head_[0].K), dmap_[0], dhead_[0].rows,
-                             const_cast<uint8_t*>(dhead_[0].w), nullptr);
+        if (head_sharded_) {
+            if (!read_output_rows(dmap_host_.data(), dhead_[0].rows, const_cast<uint8_t*>(dhead_[0].w), nullptr, err))
+                return {model::Status::Error, "mistral5: " + err};
+        } else {
+            kernels::gather_rows(head_[0].w, (int64_t) mx8_bytes(1, head_[0].K), dmap_[0], dhead_[0].rows,
+                                 const_cast<uint8_t*>(dhead_[0].w), nullptr);
+        }
         if (cudaDeviceSynchronize() != cudaSuccess) return {model::Status::Error, "mistral5: the draft head's rows did not copy"};
     }
     {
@@ -981,7 +1290,7 @@ model::Result Mistral5Model::attach(const model::LoadRequest& req, std::vector<s
     }
     if (!shared_init(err)) return {model::Status::Error, "mistral5: " + err};
     for (int i = 0; i < slots_; ++i) {
-        auto s = make_session(*this, err);
+        auto s = make_session(*this, err, i);
         if (!s) return {model::Status::Error, "mistral5: " + err};
         sessions.push_back(std::move(s));
     }
@@ -990,13 +1299,78 @@ model::Result Mistral5Model::attach(const model::LoadRequest& req, std::vector<s
     if (!tp2() && !kv_host_vmm_) {
         const Geometry& g = pack_.geo;
         size_t free_b = 0, total_b = 0;
-        if (basalt::core::gpu_mem_info(&free_b, &total_b) == cudaSuccess) {
-            const uint64_t keep = (uint64_t) reserve_mib_ * kMiB + prompt_reserve_bytes_ + kModuleRoom;
+        const bool have_mem = basalt::core::gpu_mem_info(&free_b, &total_b) == cudaSuccess;
+        if (!have_mem) (void) cudaGetLastError();
+        uint64_t target_kv_budget = kv_min_budget_;
+        if (have_mem) {
+            uint64_t tp_cushion = tp_cfg_.active() ? (6ull << 30) : 0ull;
+            if (const char* e = std::getenv("MISTRAL5_KV_CUSHION_MIB")) {
+                const long long v = std::atoll(e);
+                tp_cushion = v > 0 ? (uint64_t) v * kMiB : 0ull;
+            }
+            const uint64_t keep = (uint64_t) reserve_mib_ * kMiB + prompt_reserve_bytes_ + kModuleRoom + tp_cushion;
             const uint64_t room = free_b > keep ? free_b - keep : 0;
             const uint64_t per_pos = cell_bytes(g, kv_, mtp_);
             const uint64_t per_slot_state = slot_bytes(g, mtp_, verify_rows_);
             const uint64_t full_cap = (uint64_t) slots_ * (per_pos * (uint64_t) ctx_ + (40ull << 20) + per_slot_state);
-            const uint64_t budget = std::min(full_cap, std::max(kv_min_budget_, room));
+            target_kv_budget = std::min(full_cap, std::max(kv_min_budget_, room));
+        }
+        if (tp_cfg_.active()) {
+            if (!tp_.init(tp_cfg_, device_, err)) return {model::Status::Error, "mistral5 tp: " + err};
+            const char* sr_env = std::getenv("MISTRAL5_TP_SIDE_REDUCE");
+            const bool want_sr = !sr_env || sr_env[0] != '0';
+            const bool want_side = want_sr && tp_cfg_.backend != "tcp";
+            bool my_side_ok = false;
+            if (want_side) {
+                std::string side_addr;
+                if (const char* sm = std::getenv("BASALT_TP_SIDE_MASTER"); sm && sm[0]) {
+                    side_addr = sm;
+                } else {
+                    const size_t colon = tp_cfg_.master_addr.rfind(':');
+                    if (colon != std::string::npos) {
+                        const int base_port = std::atoi(tp_cfg_.master_addr.c_str() + colon + 1);
+                        if (base_port > 0 && base_port + 10 <= 65535) {
+                            side_addr = tp_cfg_.master_addr.substr(0, colon + 1) + std::to_string(base_port + 10);
+                        }
+                    }
+                }
+                if (!side_addr.empty()) {
+                    core::TensorTpConfig side_cfg = tp_cfg_;
+                    side_cfg.master_addr = std::move(side_addr);
+                    std::string serr;
+                    if (tp_side_.init(side_cfg, device_, serr)) {
+                        my_side_ok = true;
+                    } else {
+                        basalt::log::warn("basalt mistral5", "TP=2 secondary communicator disabled (%s)", serr.c_str());
+                    }
+                }
+            }
+            const int32_t side_flags = (my_side_ok ? 1 : 0) | (want_sr ? 2 : 0);
+            TpModelVerify mine{slots_, (int32_t) kv_, (int32_t) mtp_, drafts_, ctx_, (int32_t) head_sharded_, side_flags,
+                               target_kv_budget},
+                peer{};
+            if (!tp_.send_raw(&mine, sizeof(mine), err) || !tp_.recv_raw(&peer, sizeof(peer), err))
+                return {model::Status::Error, "mistral5 tp verify: " + err};
+            if (mine.slots != peer.slots || mine.kv_fmt != peer.kv_fmt || mine.mtp != peer.mtp ||
+                mine.drafts != peer.drafts || mine.ctx != peer.ctx || mine.head_sharded != peer.head_sharded) {
+                return {model::Status::Error,
+                        "mistral5 tp: rank 0 and rank 1 configuration mismatch (--max-running / --max-context / --kv / --spec / MISTRAL5_TP_SHARD_HEAD must match)"};
+            }
+            target_kv_budget = std::min(mine.kv_pool_budget, peer.kv_pool_budget);
+            const bool both_side = ((mine.side_comm & 1) != 0) && ((peer.side_comm & 1) != 0);
+            if (!both_side && tp_side_.active()) tp_side_.close();
+            tp_side_reduce_ = both_side && ((mine.side_comm & 2) != 0) && ((peer.side_comm & 2) != 0);
+            if (both_side) {
+                basalt::log::info("basalt mistral5",
+                                  "TP=2 dual-stream decode collective overlap ready (backend=%s, side_reduce=%d)",
+                                  tp_side_.backend_name(), (int) tp_side_reduce_);
+            }
+        }
+        if (have_mem || tp_cfg_.active()) {
+            const uint64_t per_pos = cell_bytes(g, kv_, mtp_);
+            const uint64_t per_slot_state = slot_bytes(g, mtp_, verify_rows_);
+            const uint64_t full_cap = (uint64_t) slots_ * (per_pos * (uint64_t) ctx_ + (40ull << 20) + per_slot_state);
+            const uint64_t budget = std::max(kv_min_budget_, target_kv_budget);
             kv_pool_[0].pool.set_budget(budget);
             const uint64_t gran = core::vmm::supported() ? core::vmm::granularity() : 0;
             if (kv_floor_ != 0) {

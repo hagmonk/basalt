@@ -92,6 +92,9 @@ public:
     /// and a pass; after decode windows (windows_ran()) it opens again. A group of pictures asks for pass_chunks streams of that width.
     /// On a memory shortage, restore the tier and set windows for the rest of this read.
     bool begin(cudaStream_t st, int rows, bool& windows, std::string& err, int pass_chunks = 0);
+    bool begin_exact(cudaStream_t st, int chunk_rows, int passes, std::string& err, bool* oom_out = nullptr);
+    void release_cached();
+    bool has_cached() const { return cached_small_; }
     /// The rows a chunk of the open buffers takes.
     int chunk_rows() const { return rows_; }
     /// A pass: up to pass_cap() chunks of chunk_rows() rows, each with its own streams and rows (use), run block by
@@ -231,6 +234,7 @@ public:
 private:
     static constexpr uint64_t kBlasWorkspace = 32ull << 20;
     bool alloc_gdp_tc_buf(bool protect, uint64_t loan_pool, uint64_t margin, uint64_t& untouched, std::string& err);
+    bool tp_sync_prompt_begin(int chunk_rows, int passes, uint8_t& ack_out, std::string& err);
     void log_gdp_tc_summary();
     void gemm_xb(const uint16_t* w, int64_t n_out, int64_t K, const uint16_t* x, int rows, float* y, int64_t ld_y,
                  bool accumulate, cudaStream_t st);
@@ -255,6 +259,7 @@ private:
     int banks_ = 2;
     int64_t boundary_ = -1;   // mapped expert arena before a prompt inside an external loan
     bool began_ = false;
+    bool cached_small_ = false;
     int rows_ = 0;                      // the open buffers' rows
     int fit_ = kMaxChunk;               // the widest buffers the card had room for in this read
     // the buffers of the products

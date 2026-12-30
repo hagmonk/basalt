@@ -190,7 +190,7 @@ __global__ void __launch_bounds__(kTopThreads) idx_topk_count_kernel(const float
                                                                         uint16_t* __restrict__ hist) {
     bk::pdl_wait();
     const int c = blockIdx.x, r = blockIdx.y;
-    const int64_t n = (int64_t) pos[r] + 1, c0 = (int64_t) c * kTopChunkKeys;
+    const int64_t n = min((int64_t) pos[r] + 1, (int64_t) chunks * kTopChunkKeys), c0 = (int64_t) c * kTopChunkKeys;
     if (n <= top_k || c0 >= n) return;
     __shared__ TopRadixShared sm;
     cut_count_stage(sm, scores + (size_t) r * ld + c0, (int) min((int64_t) kTopChunkKeys, n - c0),
@@ -204,12 +204,12 @@ __global__ void __launch_bounds__(kTopThreads) idx_topk_filter_kernel(const floa
                                                                          int* __restrict__ arrived) {
     bk::pdl_wait();
     const int c = blockIdx.x, r = blockIdx.y;
-    const int64_t n = (int64_t) pos[r] + 1, c0 = (int64_t) c * kTopChunkKeys;
+    const int64_t n = min((int64_t) pos[r] + 1, (int64_t) chunks * kTopChunkKeys), c0 = (int64_t) c * kTopChunkKeys;
     if (n <= top_k || c0 >= n) return;
     __shared__ TopRadixShared sm;
     const size_t list = (size_t) r * chunks + c;
     const int kept = cut_filter_stage(sm, scores + (size_t) r * ld + c0, (int) min((int64_t) kTopChunkKeys, n - c0), (uint32_t) c0,
-                                      hist + (size_t) r * chunks * kCutBins, (int) ((n + kTopChunkKeys - 1) / kTopChunkKeys),
+                                      hist + (size_t) r * chunks * kCutBins, min(chunks, (int) ((n + kTopChunkKeys - 1) / kTopChunkKeys)),
                                       (uint32_t) top_k, cand + list * top_k);
     if (threadIdx.x == 0) {
         count[list] = kept;
@@ -223,10 +223,11 @@ __global__ void __launch_bounds__(kTopThreads) idx_topk_pick_kernel(const int32_
                                                                        int32_t* __restrict__ sel) {
     bk::pdl_wait();
     const int g = blockIdx.x, r = blockIdx.y, fans = gridDim.x;
-    const int64_t n = (int64_t) pos[r] + 1;
+    const int64_t n = min((int64_t) pos[r] + 1, (int64_t) chunks * kTopChunkKeys);
     if (n <= top_k) return;
     __shared__ CutPickShared sh;
-    cut_pick_stage(sh, cand + (size_t) r * chunks * top_k, count + (size_t) r * chunks, (int) ((n + kTopChunkKeys - 1) / kTopChunkKeys),
+    cut_pick_stage(sh, cand + (size_t) r * chunks * top_k, count + (size_t) r * chunks,
+                   min(chunks, (int) ((n + kTopChunkKeys - 1) / kTopChunkKeys)),
                    (uint32_t) top_k, sel + (size_t) r * top_k, g, gcand + (size_t) r * fans * top_k, gcount + (size_t) r * fans, arrived + r);
 }
 

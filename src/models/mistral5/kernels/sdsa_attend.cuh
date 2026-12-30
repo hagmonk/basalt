@@ -388,7 +388,8 @@ __device__ void merge_stage(const int32_t* __restrict__ pos, int heads, int top_
     const int d = (int) threadIdx.x;
     const int64_t n = (int64_t) pos[r] + 1;
     const int64_t nk = n > top_k ? top_k : n;
-    const int nc = (int) ((nk + kAttnChunk - 1) / kAttnChunk);
+    const int nc = min(chunks, (int) ((nk + kAttnChunk - 1) / kAttnChunk));
+    if (nc <= 0) return;
     __shared__ float s_a[kMaxCachedChunks];
     __shared__ float s_M, s_L;
     if (d == 0) {

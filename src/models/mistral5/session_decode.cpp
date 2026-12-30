@@ -144,7 +144,11 @@ model::Result Session::decode_window(const model::DecodeRequest& r) {
                               (r.sampling->typical_p <= 0.0f || r.sampling->typical_p >= 1.0f) && r.sampling->top_a <= 0.0f &&
                               r.sampling->xtc_prob <= 0.0f && r.sampling->smooth_factor <= 0.0f &&
                               r.sampling->dyna_low == r.sampling->dyna_high;
-        const int vhead = !m_.vproxy() || !bk::mx_vhead_supported(g_.n_embd, g_.n_vocab, head) ? 0 : vhead_safe ? 1 : to_depth ? 2 : 0;
+        const int vhead = !m_.vproxy() || !bk::mx_vhead_supported(g_.n_embd, (int) m_.head().rows, head)
+                              ? 0
+                              : vhead_safe ? 1
+                                           : (to_depth && !m_.head_sharded()) ? 2
+                                                                              : 0;
         if (!forward(r.tokens + t0, n, r.pos + t0, head, nullptr, err, vhead)) return {model::Status::Error, "mistral5: " + err};
         hist_.insert(hist_.end(), r.tokens + t0, r.tokens + t0 + n);
         head_rows_ = head;
@@ -335,10 +339,19 @@ double Session::off_card_expert_share() const {
 model::Result Session::set_low_memory(bool low, int64_t& expert_slots) {
     if (m_.tp2()) return set_low_memory_tp2(low, expert_slots);
     std::string e;
+    if (m_.tp_leader()) {
+        TpHeader h{};
+        h.op = (uint8_t) TpOp::SetLowMemory;
+        h.flags = low ? 1u : 0u;
+        h.slot = (uint16_t) slot_id_;
+        if (!m_.tp_send(h, nullptr, 0, true, &e))
+            return {model::Status::Error, "mistral5 tp set_low_memory: " + e};
+    }
     core::ExpertTier* t = m_.tier();
     if (!low) m_.experts()->set_parked(false);
     if (!sync_experts(e)) return {model::Status::Error, "mistral5: " + e};
     if (low) {
+        m_.prompt().release_cached();
         t->lend_all();
     } else {
         if (!t->reclaim(e, true)) return {model::Status::Error, "mistral5: " + e};

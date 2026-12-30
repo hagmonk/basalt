@@ -112,6 +112,14 @@ bool Session::ensure(int64_t positions, bool& refused, std::string& err) {
             return false;
         }
         if (!prompt_end(err) || cudaStreamSynchronize(stream_) != cudaSuccess) return false;
+        m_.prompt().release_cached();
+        if (m_.tp_leader()) {
+            TpHeader ph{};
+            ph.op = (uint8_t) TpOp::PromptEnd;
+            ph.flags = 1u;
+            ph.slot = (uint16_t) slot_id_;
+            if (!m_.tp_send(ph, nullptr, 0, false, &err)) return false;
+        }
         if (step == KvEnsureStep::Shrink) {
             tier->shrink();
             st.shrunk = true;
@@ -131,7 +139,15 @@ bool Session::ensure(int64_t positions, bool& refused, std::string& err) {
     }
     backed_ = positions;
     idle_guard.armed = false;
-    return !st.needs_restore() || prompt_->restore_tier(stream_, err);
+    if (st.needs_restore() && !prompt_->restore_tier(stream_, err)) return false;
+    if (m_.tp_leader()) {
+        TpHeader h{};
+        h.op = (uint8_t) TpOp::KvBack;
+        h.slot = (uint16_t) slot_id_;
+        h.pos = positions;
+        if (!m_.tp_send(h, nullptr, 0, true, &err)) return false;
+    }
+    return true;
 }
 
 model::Result Session::ensured(int64_t positions) {
@@ -264,6 +280,13 @@ void Session::kv_trim(int64_t positions) {
         return;   // keep the backing promised to this slot for the duration of the loan
     }
     if (positions >= backed_) return;
+    if (m_.tp_leader()) {
+        TpHeader h{};
+        h.op = (uint8_t) TpOp::KvTrim;
+        h.slot = (uint16_t) slot_id_;
+        h.pos = positions;
+        (void) m_.tp_send(h, nullptr, 0, false);
+    }
     cudaStreamSynchronize(stream_);
     const uint64_t had = pk_.backing();
     if (idle_kv_keep_on_trim(positions, m_.slots(), pk_.usable(), m_.vram_loan())) {
@@ -435,7 +458,8 @@ std::vector<Session::CardKv> Session::kv_unmapped_by_card() const {
 size_t Session::running_bytes() const {
     const size_t conv = (size_t) g_.gdp_layers() * (g_.gdp.conv - 1) * g_.gdp.conv_cols() * 4;
     const size_t one = gs_floats_ * 4 + conv + (m_.mtp() ? (size_t) g_.n_embd * 4 : 0);
-    return m_.tp2() ? 4 + 2 * one : one;   // a tensor pair: its 4-byte head, then each card's half of the heads
+    if (m_.tp2()) return 4 + 2 * one;   // a tensor pair: its 4-byte head, then each card's half of the heads
+    return (m_.tp_active() ? sizeof(uint64_t) : 0) + one;
 }
 
 model::Result Session::running_state(int64_t pos, bool save, core::RunningState& st) {
@@ -448,6 +472,20 @@ model::Result Session::running_state(int64_t pos, bool save, core::RunningState&
         return r;
     }
     running_view(st);
+    if (m_.tp_active()) {
+        st.head.assign(sizeof(uint64_t), 0);
+        if (save && m_.tp_leader()) {
+            const uint64_t ckpt_id = m_.next_tp_ckpt_id();
+            std::memcpy(st.head.data(), &ckpt_id, sizeof(ckpt_id));
+            TpHeader h{};
+            h.op = (uint8_t) TpOp::SaveRunning;
+            h.slot = (uint16_t) slot_id_;
+            h.pos = pos;
+            h.key = ckpt_id;
+            if (!m_.tp_send(h, nullptr, 0, true, &err))
+                return {model::Status::Error, "mistral5 tp save_running: " + err};
+        }
+    }
     return {};
 }
 
@@ -473,6 +511,18 @@ model::Result Session::running_restored(int64_t pos, const uint8_t* head) {
     if (pos > cells_valid_) return {model::Status::Error, "mistral5: restored checkpoint past valid cells"};
     if (m_.tp2() && (!head || head[0] != 'T' || head[1] != 'P' || head[2] != '2' || head[3] != 1))
         return {model::Status::Error, "mistral5: the checkpoint is not a tensor pair's running state"};
+    if (m_.tp_leader()) {
+        uint64_t ckpt_id = 0;
+        if (head) std::memcpy(&ckpt_id, head, sizeof(ckpt_id));
+        TpHeader h{};
+        h.op = (uint8_t) TpOp::RestoreRunning;
+        h.slot = (uint16_t) slot_id_;
+        h.pos = pos;
+        h.key = ckpt_id;
+        std::string err;
+        if (!m_.tp_send(h, nullptr, 0, true, &err))
+            return {model::Status::Error, "mistral5 tp restore_running: " + err};
+    }
     cells_valid_ = pos;
     hist_.resize((size_t) std::min<int64_t>(pos, (int64_t) hist_.size()));
     win_pos_ = pos;
@@ -535,10 +585,109 @@ bool uma_direct_copy_ok(int device) {
 
 }  // namespace
 
+bool Session::tp_save_cells_local(int64_t positions, std::vector<core::ConversationBuffer>& out, std::string& err) {
+    std::vector<core::ConversationKv> tmp;
+    model::Result r = save_park_cells(tmp, positions, nullptr);
+    if (!r.ok()) {
+        err = r.message;
+        return false;
+    }
+    out.clear();
+    out.reserve(tmp.size());
+    for (auto& k : tmp) out.push_back(std::move(k.k));
+    return true;
+}
+
+bool Session::tp_restore_cells_local(int64_t positions, const std::vector<core::ConversationBuffer>& in, std::string& err) {
+    std::vector<std::pair<uint8_t*, int64_t>> ranges;
+    if (!kv_layers_.empty()) {
+        for (size_t i = 0; i < kv_layers_.size(); ++i) ranges.emplace_back(kv_layers_[i], kv_layer_cs_[i]);
+        if (idx_cells_) ranges.emplace_back(idx_cells_, idx_cs_);
+        for (uint8_t* idx_p : idx_layers_) ranges.emplace_back(idx_p, kIdxPackedStride);
+    } else {
+        ranges.emplace_back(cells_, cs_);
+        for (uint8_t* idx_p : idx_layers_) ranges.emplace_back(idx_p, kIdxPackedStride);
+    }
+    if (positions < 0 || positions > m_.context() || in.size() != ranges.size()) {
+        err = "invalid local restore_cells range";
+        return false;
+    }
+    for (size_t i = 0; i < ranges.size(); ++i) {
+        if (in[i].size() < (size_t) positions * (size_t) ranges[i].second) {
+            err = "invalid local restore_cells range size";
+            return false;
+        }
+    }
+    if (model::Result r = ensured(std::max<int64_t>(positions, 1)); !r.ok()) {
+        err = r.message;
+        return false;
+    }
+    if (cudaStreamSynchronize(stream_) != cudaSuccess) {
+        err = "the session stream failed";
+        return false;
+    }
+    cells_valid_ = 0;
+    const bool use_uma = !m_.tp2() && !m_.kv_host_vmm() && uma_direct_copy_ok(m_.device());
+    for (size_t i = 0; i < ranges.size(); ++i) {
+        uint8_t* ptr = ranges[i].first;
+        const size_t total = (size_t) positions * (size_t) ranges[i].second;
+        if (use_uma) {
+            if (!in[i].visit(0, total, [&](const uint8_t* p, size_t n, size_t at) {
+                    uma_copy_bytes(ptr + at, p, n, stream_);
+                    return true;
+                })) {
+                err = "writing the cells back failed";
+                return false;
+            }
+        } else if (!in[i].visit(0, total, [&](const uint8_t* p, size_t n, size_t at) {
+                       return core::device_copy(ptr + at, p, n, cudaMemcpyHostToDevice) == cudaSuccess;
+                   })) {
+            err = "writing the cells back failed";
+            return false;
+        }
+    }
+    if (use_uma && cudaStreamSynchronize(stream_) != cudaSuccess) {
+        err = "writing the cells back failed";
+        return false;
+    }
+    cells_valid_ = positions;
+    return true;
+}
+
 model::Result Session::save_park_cells(std::vector<core::ConversationKv>& kv, int64_t positions,
                                        core::ConversationSegmentPool* pool) {
     if (positions < 0 || positions > backed_) return {model::Status::Error, "mistral5: positions that were never run"};
-    if (cudaStreamSynchronize(stream_) != cudaSuccess) return {model::Status::Error, "mistral5: the session stream failed"};
+    uint64_t cell_id = 0;
+    bool sent_tp = false;
+    std::string tp_err;
+    if (m_.tp_leader() && positions > 0) {
+        cell_id = m_.next_tp_ckpt_id();
+        TpHeader h{};
+        h.op = (uint8_t) TpOp::SaveCells;
+        h.slot = (uint16_t) slot_id_;
+        h.pos = positions;
+        h.key = cell_id;
+        if (!m_.tp_comm().send_raw(&h, sizeof(h), tp_err))
+            return {model::Status::Error, "mistral5 tp save_cells header: " + tp_err};
+        sent_tp = true;
+    }
+    const auto finish_tp = [&](model::Result local_res) -> model::Result {
+        int64_t saved_id = 0;
+        if (sent_tp) {
+            uint8_t ack = 0;
+            std::string rerr;
+            if (!m_.tp_comm().recv_raw(&ack, 1, rerr))
+                return {model::Status::Error, "mistral5 tp save_cells ack: " + rerr};
+            if (ack == 1) saved_id = (int64_t) cell_id;
+            else if (ack == 2) saved_id = 0;
+            else return {model::Status::Error, "mistral5 tp save_cells: worker failed"};
+        }
+        if (!local_res.ok()) return local_res;
+        if (!kv.empty() && saved_id > 0) kv[0].idx_dim = saved_id;
+        return {};
+    };
+    if (cudaStreamSynchronize(stream_) != cudaSuccess)
+        return finish_tp({model::Status::Error, "mistral5: the session stream failed"});
     kv.clear();
     const bool use_uma = !m_.tp2() && !m_.kv_host_vmm() && uma_direct_copy_ok(m_.device());
     auto save_one = [&](uint8_t* ptr, int64_t stride, const char* what) -> model::Result {
@@ -563,19 +712,19 @@ model::Result Session::save_park_cells(std::vector<core::ConversationKv>& kv, in
     };
     if (!kv_layers_.empty()) {
         for (size_t i = 0; i < kv_layers_.size(); ++i)
-            if (model::Result r = save_one(kv_layers_[i], kv_layer_cs_[i], "cells"); !r.ok()) return r;
+            if (model::Result r = save_one(kv_layers_[i], kv_layer_cs_[i], "cells"); !r.ok()) return finish_tp(r);
         if (idx_cells_)
-            if (model::Result r = save_one(idx_cells_, idx_cs_, "indexer cells"); !r.ok()) return r;
+            if (model::Result r = save_one(idx_cells_, idx_cs_, "indexer cells"); !r.ok()) return finish_tp(r);
         for (uint8_t* idx_p : idx_layers_)
-            if (model::Result r = save_one(idx_p, kIdxPackedStride, "indexer cells"); !r.ok()) return r;
+            if (model::Result r = save_one(idx_p, kIdxPackedStride, "indexer cells"); !r.ok()) return finish_tp(r);
     } else {
-        if (model::Result r = save_one(cells_, cs_, "cells"); !r.ok()) return r;
+        if (model::Result r = save_one(cells_, cs_, "cells"); !r.ok()) return finish_tp(r);
         for (uint8_t* idx_p : idx_layers_)
-            if (model::Result r = save_one(idx_p, kIdxPackedStride, "indexer cells"); !r.ok()) return r;
+            if (model::Result r = save_one(idx_p, kIdxPackedStride, "indexer cells"); !r.ok()) return finish_tp(r);
     }
     if (use_uma && cudaStreamSynchronize(stream_) != cudaSuccess)
-        return {model::Status::Error, "mistral5: reading the cells failed"};
-    return {};
+        return finish_tp({model::Status::Error, "mistral5: reading the cells failed"});
+    return finish_tp({});
 }
 
 model::Result Session::restore_cells(const std::vector<core::ConversationKv>& kv, int64_t positions) {
@@ -603,11 +752,71 @@ model::Result Session::restore_cells(const std::vector<core::ConversationKv>& kv
                 return {model::Status::Error, "mistral5: a parked conversation has other indexer cells"};
     }
     if (model::Result r = ensured(std::max<int64_t>(positions, 1)); !r.ok()) return r;
-    if (cudaStreamSynchronize(stream_) != cudaSuccess) return {model::Status::Error, "mistral5: the session stream failed"};
+    const uint64_t cell_id = (m_.tp_leader() && positions > 0 && !kv.empty() && kv[0].idx_dim > 0)
+                                 ? (uint64_t) kv[0].idx_dim
+                                 : 0;
+    bool sent_by_id = false;
+    std::string tp_err;
+    if (cell_id > 0) {
+        TpHeader h{};
+        h.op = (uint8_t) TpOp::RestoreCells;
+        h.flags = 1u;
+        h.slot = (uint16_t) slot_id_;
+        h.pos = positions;
+        h.key = cell_id;
+        if (!m_.tp_comm().send_raw(&h, sizeof(h), tp_err))
+            return {model::Status::Error, "mistral5 tp restore_cells id header: " + tp_err};
+        sent_by_id = true;
+    }
+    const auto finish_tp_restore = [&](model::Result local_res) -> model::Result {
+        if (sent_by_id) {
+            uint8_t ack = 0;
+            std::string rerr;
+            if (!m_.tp_comm().recv_raw(&ack, 1, rerr))
+                return {model::Status::Error, "mistral5 tp restore_cells id ack: " + rerr};
+            if (ack == 1) return local_res;
+            if (ack == 0) return {model::Status::Error, "mistral5 tp restore_cells: worker failed"};
+        }
+        if (!local_res.ok()) return local_res;
+        if (m_.tp_leader()) {
+            const size_t total_b = cells_bytes(positions);
+            TpHeader h{};
+            h.op = (uint8_t) TpOp::RestoreCells;
+            h.flags = 0u;
+            h.slot = (uint16_t) slot_id_;
+            h.pos = positions;
+            h.key = (uint64_t) total_b;
+            if (!m_.tp_comm().send_raw(&h, sizeof(h), tp_err))
+                return {model::Status::Error, "mistral5 tp restore_cells header: " + tp_err};
+            std::vector<int64_t> strides;
+            if (!kv_layers_.empty()) {
+                for (int64_t s : kv_layer_cs_) strides.push_back(s);
+                if (idx_cells_) strides.push_back(idx_cs_);
+                for (size_t i = 0; i < idx_layers_.size(); ++i) strides.push_back(kIdxPackedStride);
+            } else {
+                strides.push_back(cs_);
+                for (size_t i = 0; i < idx_layers_.size(); ++i) strides.push_back(kIdxPackedStride);
+            }
+            bool ok = true;
+            for (size_t ri = 0; ok && ri < strides.size(); ++ri) {
+                const size_t range_b = (size_t) positions * (size_t) strides[ri];
+                ok = kv[ri].k.visit(0, range_b, [&](const uint8_t* p, size_t n, size_t) {
+                    return m_.tp_comm().send_raw(p, n, tp_err);
+                });
+            }
+            if (!ok) return {model::Status::Error, "mistral5 tp restore_cells payload: " + tp_err};
+            uint8_t ack = 0;
+            if (!m_.tp_comm().recv_raw(&ack, 1, tp_err) || ack != 1)
+                return {model::Status::Error, "mistral5 tp restore_cells ack: " + (tp_err.empty() ? "worker failed" : tp_err)};
+        }
+        return {};
+    };
+    if (cudaStreamSynchronize(stream_) != cudaSuccess)
+        return finish_tp_restore({model::Status::Error, "mistral5: the session stream failed"});
     if (m_.tp2()) {
         bool ok1 = false;
         m_.tp_worker().run([&] { ok1 = cudaStreamSynchronize(r1_.stream) == cudaSuccess; });
-        if (!ok1) return {model::Status::Error, "mistral5: the second card's stream failed"};
+        if (!ok1) return finish_tp_restore({model::Status::Error, "mistral5: the second card's stream failed"});
     }
     cells_valid_ = 0;
     const bool use_uma = !m_.tp2() && !m_.kv_host_vmm() && uma_direct_copy_ok(m_.device());
@@ -632,21 +841,25 @@ model::Result Session::restore_cells(const std::vector<core::ConversationKv>& kv
     };
     if (!kv_layers_.empty()) {
         for (size_t i = 0; i < kv_layers_.size(); ++i)
-            if (model::Result r = load_one(i, kv_layers_[i], kv_layer_cs_[i], "cells"); !r.ok()) return r;
+            if (model::Result r = load_one(i, kv_layers_[i], kv_layer_cs_[i], "cells"); !r.ok())
+                return finish_tp_restore(r);
         size_t off = kv_layers_.size();
         if (idx_cells_)
-            if (model::Result r = load_one(off++, idx_cells_, idx_cs_, "indexer cells"); !r.ok()) return r;
+            if (model::Result r = load_one(off++, idx_cells_, idx_cs_, "indexer cells"); !r.ok())
+                return finish_tp_restore(r);
         for (size_t i = 0; i < idx_layers_.size(); ++i)
-            if (model::Result r = load_one(off + i, idx_layers_[i], kIdxPackedStride, "indexer cells"); !r.ok()) return r;
+            if (model::Result r = load_one(off + i, idx_layers_[i], kIdxPackedStride, "indexer cells"); !r.ok())
+                return finish_tp_restore(r);
     } else {
-        if (model::Result r = load_one(0, cells_, cs_, "cells"); !r.ok()) return r;
+        if (model::Result r = load_one(0, cells_, cs_, "cells"); !r.ok()) return finish_tp_restore(r);
         for (size_t i = 0; i < idx_layers_.size(); ++i)
-            if (model::Result r = load_one(1 + i, idx_layers_[i], kIdxPackedStride, "indexer cells"); !r.ok()) return r;
+            if (model::Result r = load_one(1 + i, idx_layers_[i], kIdxPackedStride, "indexer cells"); !r.ok())
+                return finish_tp_restore(r);
     }
     if (use_uma && cudaStreamSynchronize(stream_) != cudaSuccess)
-        return {model::Status::Error, "mistral5: writing the cells back failed"};
+        return finish_tp_restore({model::Status::Error, "mistral5: writing the cells back failed"});
     cells_valid_ = positions;
-    return {};
+    return finish_tp_restore({});
 }
 
 bool Session::can_copy_cells_from(const model::ModelSession& from, int64_t positions) const {
@@ -662,12 +875,12 @@ bool Session::can_copy_cells_from(const model::ModelSession& from, int64_t posit
     return true;
 }
 
-model::Result Session::copy_cells_from(model::ModelSession& from, int64_t positions) {
-    if (!can_copy_cells_from(from, positions))
-        return {model::Status::NotImplemented, "mistral5: incompatible positional caches"};
-    const auto& src = static_cast<const Session&>(from);
+bool Session::tp_copy_cells_from(const Session& src, int64_t positions, std::string& err) {
+    if (!can_copy_cells_from(src, positions)) {
+        err = "incompatible positional caches";
+        return false;
+    }
     const core::OnDevice on(m_.device());
-    std::string err;
     core::CellCopyPlan plan;
     plan.add_stream(m_.device(), stream_);
     plan.add_stream(m_.device(), side_);
@@ -676,27 +889,57 @@ model::Result Session::copy_cells_from(model::ModelSession& from, int64_t positi
     if (positions > 0) {
         if (!kv_layers_.empty()) {
             for (size_t i = 0; i < kv_layers_.size(); ++i)
-                plan.contiguous(kv_layers_[i], src.kv_layers_[i], (size_t) positions * (size_t) kv_layer_cs_[i], m_.device(),
-                                stream_, src.stream_);
+                plan.contiguous(kv_layers_[i], src.kv_layers_[i], (size_t) positions * (size_t) kv_layer_cs_[i],
+                                m_.device(), stream_, src.stream_);
         } else {
             plan.contiguous(cells_, src.cells_, (size_t) positions * (size_t) cs_, m_.device(), stream_, src.stream_);
         }
         for (size_t i = 0; i < idx_layers_.size(); ++i)
-            plan.contiguous(idx_layers_[i], src.idx_layers_[i], (size_t) positions * (size_t) kIdxPackedStride, m_.device(),
-                            stream_, src.stream_);
+            plan.contiguous(idx_layers_[i], src.idx_layers_[i], (size_t) positions * (size_t) kIdxPackedStride,
+                            m_.device(), stream_, src.stream_);
     }
     if (!plan.valid(err) || !plan.drain(err)) {
         cells_valid_ = 0;
-        return {model::Status::Error, "mistral5: " + err};
+        return false;
     }
-    if (model::Result r = ensured(std::max<int64_t>(positions, 1)); !r.ok()) return r;
+    if (model::Result r = ensured(std::max<int64_t>(positions, 1)); !r.ok()) {
+        err = r.message;
+        return false;
+    }
     cells_valid_ = 0;
     if (!plan.copy(err)) {
         stale_ = true;
-        return {model::Status::Error, "mistral5: " + err};
+        return false;
     }
     cells_valid_ = positions;
     ds_.pending = 0;
+    return true;
+}
+
+model::Result Session::copy_cells_from(model::ModelSession& from, int64_t positions) {
+    if (!can_copy_cells_from(from, positions))
+        return {model::Status::NotImplemented, "mistral5: incompatible positional caches"};
+    const auto& src = static_cast<const Session&>(from);
+    std::string err;
+    bool sent_tp = false;
+    if (m_.tp_leader()) {
+        TpHeader h{};
+        h.op = (uint8_t) TpOp::CopyCells;
+        h.slot = (uint16_t) slot_id_;
+        h.aux = (uint32_t) src.slot_id();
+        h.pos = positions;
+        if (!m_.tp_comm().send_raw(&h, sizeof(h), err))
+            return {model::Status::Error, "mistral5 tp copy_cells header: " + err};
+        sent_tp = true;
+    }
+    const bool local_ok = tp_copy_cells_from(src, positions, err);
+    if (sent_tp) {
+        uint8_t ack = 0;
+        std::string rerr;
+        if (!m_.tp_comm().recv_raw(&ack, 1, rerr) || ack != 1)
+            return {model::Status::Error, "mistral5 tp copy_cells: " + (rerr.empty() ? "worker failed" : rerr)};
+    }
+    if (!local_ok) return {model::Status::Error, "mistral5: " + err};
     return {};
 }
 

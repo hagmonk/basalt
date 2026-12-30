@@ -313,6 +313,7 @@ cudaError_t PromptPath::alloc_all() {
 }
 
 void PromptPath::free_all() {
+    cached_small_ = false;
     // No transfer may outlive the scratch it uses, including the initial clear on an error path.
     if (copy_) cudaStreamSynchronize(copy_);
     if (kv_copy_) cudaStreamSynchronize(kv_copy_);
@@ -369,6 +370,24 @@ bool PromptPath::ping_direct_peers(std::string& err) {
     return true;
 }
 
+void PromptPath::release_cached() {
+    if (!cached_small_) return;
+    cached_small_ = false;
+    tier_epoch_ = 0;
+    free_all();
+}
+
+bool PromptPath::tp_sync_prompt_begin(int chunk_rows, int passes, uint8_t& ack_out, std::string& err) {
+    ack_out = 1u;
+    if (!m_.tp_leader()) return true;
+    TpHeader h{};
+    h.op = (uint8_t) TpOp::PromptBegin;
+    h.aux = (uint32_t) chunk_rows;
+    h.pos = (int64_t) passes;
+    if (!m_.tp_comm().send_raw(&h, sizeof(h), err)) return false;
+    return m_.tp_comm().recv_raw(&ack_out, 1, err);
+}
+
 bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& err, int pass_chunks) {
     if (!ping_direct_peers(err)) return false;
     last_peer_ping_ = std::chrono::steady_clock::now();
@@ -378,7 +397,32 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
     const int want = std::min(fit_, (std::max(rows, 1) + kMinChunk - 1) / kMinChunk * kMinChunk);
     const int total_rows = pass_chunks > 1 ? pass_chunks * want : rows;
     if (began_ && !aged_ && rows_ >= want && (pass_chunks <= 1 || pass_cap() >= pass_chunks) &&
-        tier_epoch_ == m_.tier()->backing_epoch() && take_open(st, total_rows)) return true;
+        tier_epoch_ == m_.tier()->backing_epoch() && take_open(st, total_rows)) {
+        uint8_t ack = 1u;
+        if (!tp_sync_prompt_begin(rows_, pass_cap(), ack, err)) return false;
+        if (ack == 1u) return true;
+        if (ack == 0u) {
+            if (err.empty()) err = "TP worker prompt_begin failed";
+            return false;
+        }
+    }
+    if (!began_ && cached_small_) {
+        if (!aged_ && rows_ >= want && (pass_chunks <= 1 || pass_cap() >= pass_chunks) &&
+            tier_epoch_ == m_.tier()->backing_epoch()) {
+            uint8_t ack = 1u;
+            if (!tp_sync_prompt_begin(rows_, pass_cap(), ack, err)) return false;
+            if (ack == 1u) {
+                cached_small_ = false;
+                began_ = true;
+                return true;
+            }
+            if (ack == 0u) {
+                if (err.empty()) err = "TP worker prompt_begin failed";
+                return false;
+            }
+        }
+        release_cached();
+    }
     if (began_ && !end(st, err)) return false;
     rows_ = want;
     const Geometry& g = m_.geo();
@@ -455,7 +499,7 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
     // The piece's stream is sized in steps of kMinChunk like every other buffer, so a kernel that reads the padding of its last
     // tile stays inside it.
     const bool shared = boundary_ < 0 && most > 0;
-    int tail_rows = shared && !routed_ && ride_ > 0 ? (ride_ + kMinChunk - 1) / kMinChunk * kMinChunk : 0;
+    int tail_rows = (!m_.tp_active() && shared && !routed_ && ride_ > 0) ? (ride_ + kMinChunk - 1) / kMinChunk * kMinChunk : 0;
     rode_ = ride_ > 0;
     const auto whole = [&] {   // the chunks of the read that are not its riding piece, at the buffers' present width
         const int rem = total_rows % rows_;
@@ -699,7 +743,7 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
     }
     uint64_t untouched = 0;
     const char* sfe = std::getenv("MISTRAL5_SCAN_FORK");
-    const bool allow_scan_fork = sfe ? (sfe[0] != '0') : !(m_.prefill_lt() && m_.experts()->all_on_card());
+    const bool allow_scan_fork = !m_.tp_active() && (sfe ? (sfe[0] != '0') : !(m_.prefill_lt() && m_.experts()->all_on_card()));
     if (allow_scan_fork && !alloc_scan_fork(protect, protect ? loan : bufs_.left, kMargin, untouched, err)) return false;
     if (!alloc_gdp_tc_buf(protect, untouched, kMargin, untouched, err)) return false;
     int reused = 0, ready = 0, files = 0;
@@ -786,6 +830,236 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
     began_ = true;
     // what a pass held for want of room, until a pass holds as many chunks again as were asked for
     room_rows_ = room_after(room_rows_, pass_cap() * rows_, asked_ * rows_, kMaxChunk, pass_limit() * kMaxChunk);
+    if (m_.tp_leader()) {
+        uint8_t ack = 1u;
+        if (!tp_sync_prompt_begin(rows_, pass_cap(), ack, err)) {
+            began_ = false;
+            tier_epoch_ = 0;
+            free_all();
+            return false;
+        }
+        if (ack == 0u) {
+            began_ = false;
+            tier_epoch_ = 0;
+            free_all();
+            if (err.empty()) err = "TP worker prompt_begin failed";
+            return false;
+        }
+        if (ack == 2u) {
+            const int prev_rows = rows_;
+            const bool had_loan = bufs_.base != nullptr;
+            began_ = false;
+            tier_epoch_ = 0;
+            free_all();
+            if (!restore_tier(st, err, boundary_)) return false;
+            if (!had_loan && prev_rows > kMinChunk) {
+                fit_ = std::max(kMinChunk, prev_rows / 2);
+                return begin(st, std::min(rows, fit_), windows, err, pass_chunks);
+            }
+            windows = true;
+            room_rows_ = max_chunk();
+            return true;
+        }
+    }
+    return true;
+}
+
+bool PromptPath::begin_exact(cudaStream_t st, int chunk_rows, int passes, std::string& err, bool* oom_out) {
+    if (oom_out) *oom_out = false;
+    if (chunk_rows < kMinChunk || passes < 1) {
+        err = "invalid exact prompt_begin dimensions";
+        return false;
+    }
+    if ((began_ || cached_small_) && !aged_ && rows_ == chunk_rows && pass_cap() == passes &&
+        tier_epoch_ == m_.tier()->backing_epoch()) {
+        cached_small_ = false;
+        began_ = true;
+        return true;
+    }
+    if (began_ && !end(st, err)) return false;
+    if (cached_small_) release_cached();
+    rows_ = chunk_rows;
+    const Geometry& g = m_.geo();
+    core::ExpertTier* tier = m_.tier();
+    const int NE = g.n_expert, NL = g.n_moe;
+    const uint64_t slot = m_.stage_slot();
+    if (cudaStreamSynchronize(st) != cudaSuccess || !m_.experts()->prompt_begin(st, err, /*drain_restore=*/false) ||
+        cudaStreamSynchronize(st) != cudaSuccess) {
+        if (err.empty()) err = "the session stream failed";
+        return false;
+    }
+    tier->settle(/*drain_restore=*/false);
+    const auto most_off = [&] {
+        int most = 0;
+        for (int l = 0; l < NL; ++l) {
+            int n = 0;
+            for (int e = 0; e < NE; ++e) n += tier->locate(l, e).dev == nullptr;
+            most = std::max(most, n);
+        }
+        return most;
+    };
+    boundary_ = m_.vram_loan() ? tier->mapped_base() : -1;
+    banks_ = boundary_ >= 0 ? 1 : 2;
+    const uint64_t own = work_bytes(rows_) + kMargin;
+    const uint64_t sav = layout_savings(rows_);
+    const int staged_layers = boundary_ >= 0 ? 0 : (tier->peers().empty() ? 4 : 2);
+    const bool direct_staging = boundary_ < 0 && std::any_of(direct_.begin(), direct_.end(), [](char d) { return d != 0; });
+    int most = most_off();
+    off_host_.assign((size_t) NL * NE, nullptr);
+    routed_ = false;
+    rode_ = false;
+    const uint64_t extra = (uint64_t) std::max(0, passes - 1) * (uint64_t) rows_ * pass_row_bytes(g);
+    bool shrunk = false;
+    for (int round = 0;; ++round) {
+        size_t free_b = 0, total_b = 0;
+        if (core::gpu_mem_info(&free_b, &total_b) != cudaSuccess) {
+            err = "cannot query free memory for the prompt path";
+            return false;
+        }
+        const uint64_t lent_b = tier->lent_bytes();
+        free_b += lent_b;
+        const uint64_t avail = boundary_ >= 0 ? (uint64_t) (boundary_ - tier->mapped_base())
+                                              : free_b > tier->free_floor() ? free_b - tier->free_floor() : 0;
+        const uint64_t staging = banks_ * (uint64_t) stage_of(most) * slot;
+        const uint64_t need = prompt_need(own, sav, extra, staging, most > 0 ? staging + kStageRoom : 0, avail,
+                                          lent_b, tier->free_floor(), direct_staging);
+        if (avail >= need) break;
+        if (boundary_ < 0 && m_.reclaim_idle_kv(nullptr, 0, idle_kv_prompt_need_vram(need, lent_b), tier->free_floor(), false)) {
+            round = -1;
+            continue;
+        }
+        const bool can_lend = tier_can_lend_for_prompt(tier->frozen());
+        if (can_lend && !shrunk && !tier->partial_lend()) {
+            shrunk = true;
+            tier->shrink();
+            tier->settle(/*drain_restore=*/false);
+            most = most_off();
+            round = -1;
+            continue;
+        }
+        const uint64_t short_b = need - avail;
+        const bool lent = can_lend && round < 8 && tier->partial_lend() &&
+                          (boundary_ >= 0 ? tier->lend_bytes(short_b) : tier->lend(need, true, sav + kMargin, staged_layers));
+        if (tier->tier_failed()) {
+            err = "could not move the expert copies for the prompt";
+            return false;
+        }
+        if (can_lend && !lent && !shrunk && boundary_ < 0 && tier->partial_lend() && tier->mapped_ext() > 0) {
+            shrunk = true;
+            tier->shrink();
+            tier->settle();
+            most = most_off();
+            round = -1;
+            continue;
+        }
+        if (!lent) {
+            free_all();
+            std::string rerr;
+            (void) restore_tier(st, rerr, boundary_);
+            if (oom_out) *oom_out = true;
+            err = "TP worker short of device memory for prompt buffers";
+            return false;
+        }
+        tier->settle(/*drain_restore=*/false);
+        most = most_off();
+    }
+    if (!m_.experts()->prompt_begin(st, err, /*drain_restore=*/false) || cudaStreamSynchronize(st) != cudaSuccess) return false;
+    bufs_.base = tier->lent_data();
+    const uint64_t loan = tier->lent_bytes();
+    stage_n_ = stage_of(most);
+    small_ = false;
+    uint64_t free_out_b = 0, need_outside = 1;
+    if (direct_staging && loan > 0 && loan <= sav) {
+        size_t free_out = 0, total_out = 0;
+        const uint64_t pass_est = (uint64_t) (passes - 1) * rows_ * pass_row_bytes(g);
+        need_outside = tier->free_floor() + (stage_n_ > 0 ? staging_bytes() : 0) + (own > sav ? own - sav : 0) + pass_est;
+        if (core::gpu_mem_info(&free_out, &total_out) == cudaSuccess) free_out_b = free_out;
+        else (void) cudaGetLastError();
+    }
+    const bool protect = !tier->ext_lent_bytes() && protect_loan(loan, sav, free_out_b, need_outside, direct_staging);
+    bufs_.left = protect ? 0 : loan;
+    const cudaError_t status = alloc_all();
+    if (status != cudaSuccess) {
+        cudaGetLastError();
+        free_all();
+        std::string rerr;
+        (void) restore_tier(st, rerr, boundary_);
+        if (status == cudaErrorMemoryAllocation) {
+            if (oom_out) *oom_out = true;
+            err = "TP worker cudaMalloc failed for prompt buffers";
+            return false;
+        }
+        err = std::string("cannot prepare TP worker prompt buffers: ") + cudaGetErrorString(status);
+        return false;
+    }
+    pass_streams_.assign(1, w_->streams);
+    pass_io_.assign(1, w_->io);
+    for (int s = 1; s < passes; ++s) {
+        bool ok = true;
+        float* sb = (float*) bufs_.take((size_t) rows_ * kStreams * g.n_embd * 4, ok);
+        int32_t* io = ok ? (int32_t*) bufs_.take((size_t) 2 * rows_ * 4, ok) : nullptr;
+        if (!ok) {
+            const cudaError_t ce = cudaGetLastError();
+            free_all();
+            std::string rerr;
+            (void) restore_tier(st, rerr, boundary_);
+            if (ce == cudaErrorMemoryAllocation && oom_out) *oom_out = true;
+            err = "cannot allocate TP worker prompt pass";
+            return false;
+        }
+        pass_streams_.push_back(sb);
+        pass_io_.push_back(io);
+    }
+    bk::NativeExpertLayout L = bk::native_expert_layout(kTypeMxfp4, kTypeMxfp4, g.n_latent, g.n_ff_exp);
+    bk::native_expert_gateless(L, g.clamp);
+    eb_.neuron_major = m_.experts()->zeroskip_mode() == 3;
+    eb_.up_neuron_major = m_.experts()->up_neuron_major();
+    uint64_t untouched = protect ? loan : bufs_.left;
+    if (!alloc_gdp_tc_buf(protect, untouched, kMargin, untouched, err)) return false;
+    int files = 0;
+    ram_.assign((size_t) NL, {});
+    std::vector<const void*> up((size_t) NL * NE), dn((size_t) NL * NE);
+    for (int l = 0; l < NL; ++l) {
+        int k = 0, nb = 0;
+        for (int e = 0; e < NE; ++e) {
+            const core::ExpertTier::Source src = tier->locate(l, e);
+            const uint8_t* dev = src.dev;
+            if (!dev) dev = tier->lent_copy(l, e, untouched);
+            if (!dev) off_host_[(size_t) l * NE + e] = tier->host_blob(l, e);
+            if (!dev) {
+                Staged x{k++, tier->host_blob(l, e), m_.pack().experts[(size_t) l].blob_bytes};
+                x.batch = x.host && tier->pinned_blob(l, e) != nullptr;
+                if (x.host && !src.peer && !tier->ram_blob(l, e)) {
+                    x.file = true, x.at = m_.pack().experts_range.offset + m_.pack().experts[(size_t) l].offset + (uint64_t) e * x.bytes;
+                    ++files;
+                }
+                if (!x.host) {
+                    if (!src.peer || nb >= bounce_.n) {
+                        free_all();
+                        err = "expert " + std::to_string(e) + " of layer " + std::to_string(l) + " has no place to copy from";
+                        return false;
+                    }
+                    x.peer = src.peer, x.card = tier->home_card(l, e), x.bk = nb++;
+                }
+                dev = staging_ + ((size_t) (l % banks_) * stage_n_ + x.k) * slot;
+                ram_[(size_t) l].push_back(x);
+            }
+            up[(size_t) l * NE + e] = dev;
+            dn[(size_t) l * NE + e] = dev + L.down_off;
+        }
+    }
+    if (files) open_files();
+    file_on_ = files > 0 && file_ring_.is_open();
+    up_h_ = std::move(up), dn_h_ = std::move(dn);
+    if (!write_tables(st)) {
+        free_all();
+        err = "cannot write TP worker prompt expert tables";
+        return false;
+    }
+    asked_ = passes;
+    tier_epoch_ = tier->backing_epoch();
+    began_ = true;
+    room_rows_ = room_after(room_rows_, pass_cap() * rows_, asked_ * rows_, kMaxChunk, pass_limit() * kMaxChunk);
     return true;
 }
 
@@ -796,10 +1070,41 @@ bool PromptPath::end(cudaStream_t st, std::string& err, bool defer_peer) {
                                            [&] { return restore_tier(st, err, /*boundary=*/-1, /*defer_peer=*/false); });
     }
     began_ = aged_ = false;
+    const uint64_t prev_epoch = tier_epoch_;
     tier_epoch_ = 0;
     routed_end();
     const cudaError_t se = cudaStreamSynchronize(st);
     const cudaError_t ce = copy_ ? cudaStreamSynchronize(copy_) : cudaSuccess;
+    static const bool tp_cache_prompt = [] {
+        if (const char* e = std::getenv("MISTRAL5_TP_CACHE_PROMPT")) return e[0] != '0';
+        return true;
+    }();
+    if (m_.tp_active() && tp_cache_prompt && se == cudaSuccess && ce == cudaSuccess &&
+        !staging_ && !kv_stage_ && bufs_.base == nullptr && m_.experts()->all_on_card() &&
+        (!m_.tier() || (!m_.tier()->lent_bytes() && !m_.tier()->ext_lent_bytes() && !m_.tier()->has_deferred_restore())) &&
+        rows_ <= max_chunk()) {
+        bool keep = !m_.tp_leader() || rows_ <= kMinChunk;
+        if (!keep) {
+            size_t free_b = 0, total_b = 0;
+            if (core::gpu_mem_info(&free_b, &total_b) == cudaSuccess) {
+                const size_t min_free = rows_ <= kGridRows ? (8ull << 30) : (12ull << 30);
+                keep = free_b >= min_free;
+            } else {
+                (void) cudaGetLastError();
+            }
+        }
+        if (keep) {
+            hold_ = false;
+            use(0);
+            if (!restore_tier(st, err, boundary_, defer_peer)) {
+                free_all();
+                return false;
+            }
+            tier_epoch_ = m_.tier() ? m_.tier()->backing_epoch() : prev_epoch;
+            cached_small_ = true;
+            return true;
+        }
+    }
     free_all();
     if (se != cudaSuccess || ce != cudaSuccess) {
         err = std::string("prompt stream sync failed before tier restore: ") +

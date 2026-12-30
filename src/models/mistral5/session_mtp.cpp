@@ -119,7 +119,9 @@ void Session::draft_rows(int rows, int n, int64_t keys) {
         // stream and the card's own experts run beside the mixer and the shared expert on the side stream (hiding the
         // the routed experts read the block's input before its mixer: run them on the side stream beside attention and shared MLP
         const bool fork = m_.experts()->all_on_card() || (m_.experts()->off_card() && m_.experts()->peer());
-        const bool fused_moe = fork && mt.moe.lat_up.mx8.w != nullptr && m_.experts()->all_on_card() && g_.n_latent == 768;
+        const bool fused_moe = !m_.tp_active() && fork && mt.moe.lat_up.mx8.w != nullptr && m_.experts()->all_on_card() &&
+                               g_.n_latent == 768;
+        const bool tp_side_done = m_.tp_side_reduce_on() && fork && m_.experts()->all_on_card();
         if (fork) {
             const bool route_first = !m_.experts()->all_on_card();
             const int32_t* ids = route_first ? moe_route(w, mt.moe, w.xr, rows, false) : nullptr;
@@ -128,10 +130,27 @@ void Session::draft_rows(int rows, int n, int64_t keys) {
             std::swap(stream_, side_);
             {
                 const bk::PdlScope pdl(true, true);
-                if (route_first) decode_own(w, mt.moe, rows, ids);
-                else if (fused_moe) {
+                if (route_first) {
+                    decode_own(w, mt.moe, rows, ids);
+                    if (m_.tp_active())
+                        latent_sum(w.ex_rows, w.rw, rows, g_.n_used, g_.n_latent, w.upd + (size_t) rows * E, stream_);
+                } else if (fused_moe) {
                     const int32_t* fids = moe_route(w, mt.moe, w.xr, rows, false);
                     decode_own_fused(w, mt.moe, rows, fids, w.routed);
+                } else if (tp_side_done) {
+                    const int32_t* fids = moe_route(w, mt.moe, w.xr, rows, false);
+                    decode_own_tp_sum(w, mt.moe, rows, fids, w.latn);
+                    m_.tp_side_all_reduce_decode(w.latn, (size_t) rows * g_.n_latent, stream_);
+                    bk::rms_norm_rows(w.latn, mt.moe.lat_norm, rows, g_.n_latent, eps, w.lat, stream_);
+                    if (mt.moe.lat_up.mx8.w) {
+                        bk::native_quantize_q8_1(w.lat, w.exq, g_.n_latent, rows, stream_);
+                        bk::native_mxfp8_mmvq(mt.moe.lat_up.mx8.w, w.exq, w.routed, g_.n_latent, E, rows, stream_);
+                    } else {
+                        bf16(w, mt.moe.lat_up.w, E, g_.n_latent, w.lat, rows, w.routed, E);
+                    }
+                } else if (m_.tp_active()) {
+                    const int32_t* fids = moe_route(w, mt.moe, w.xr, rows, false);
+                    decode_own_tp_sum(w, mt.moe, rows, fids, w.upd + (size_t) rows * E);
                 } else moe_start(w, mt.moe, w.xr, rows, false);
             }
             std::swap(stream_, side_);
@@ -139,12 +158,32 @@ void Session::draft_rows(int rows, int n, int64_t keys) {
         }
         bk::rms_norm_rows(b.dr.x, mt.attn_norm, rows, E, eps, w.xa, stream_);
         sdsa(w, mt.sdsa, mtp_cache_, w.xa, rows, pos, keys, w.upd, false, kMtpState);
+        if (m_.tp_active()) m_.tp_all_reduce_decode(w.upd, (size_t) rows * E, stream_);
         bk::add_rms_norm(b.dr.x, w.upd, nullptr, mt.ffn_norm, rows, E, eps, b.dr.res, w.xf, stream_);
         window_mlp(w, mt.moe.sh_up, mt.moe.sh_down, rows);
         if (fork) {
-            cudaStreamWaitEvent(stream_, join_ev_, 0);
-            if (!fused_moe) moe_finish(w, mt.moe, rows, false, w.routed);
-            else bk::pdl_state().plain = 1;
+            if (m_.tp_active()) {
+                if (tp_side_done) {
+                    m_.tp_all_reduce_decode(w.upd, (size_t) rows * E, stream_);
+                    cudaStreamWaitEvent(stream_, join_ev_, 0);
+                    bk::pdl_state().plain = 1;
+                } else {
+                    cudaStreamWaitEvent(stream_, join_ev_, 0);
+                    float* lat_sum = w.upd + (size_t) rows * E;
+                    m_.tp_all_reduce_decode(w.upd, (size_t) rows * (E + g_.n_latent), stream_);
+                    bk::rms_norm_rows(lat_sum, mt.moe.lat_norm, rows, g_.n_latent, eps, w.latn, stream_);
+                    if (mt.moe.lat_up.mx8.w) {
+                        bk::native_quantize_q8_1(w.latn, w.exq, g_.n_latent, rows, stream_);
+                        bk::native_mxfp8_mmvq(mt.moe.lat_up.mx8.w, w.exq, w.routed, g_.n_latent, E, rows, stream_);
+                    } else {
+                        bf16(w, mt.moe.lat_up.w, E, g_.n_latent, w.latn, rows, w.routed, E);
+                    }
+                }
+            } else {
+                cudaStreamWaitEvent(stream_, join_ev_, 0);
+                if (!fused_moe) moe_finish(w, mt.moe, rows, false, w.routed);
+                else bk::pdl_state().plain = 1;
+            }
         } else {
             moe(w, mt.moe, w.xr, rows, false, w.routed);
         }
@@ -190,20 +229,36 @@ model::Result Session::draft_batch(model::ModelSession* const* peers, const int3
     std::vector<int> at;   // the peers' indices
     int most = 0;
     {
+        const int hist_cap = std::min(kHistoryRows, b.w.R);
+        if (m_.tp_leader()) {
+            TpHeader hh{};
+            hh.op = (uint8_t) TpOp::HistoryBegin;
+            hh.aux = (uint32_t) hist_cap;
+            if (std::string herr; !m_.tp_send(hh, nullptr, 0, false, &herr))
+                return {model::Status::Error, "mistral5 tp history_begin: " + herr};
+        }
         // the slots' settles queue their MTP rows (history_queue); they run as one call once every slot is settled
         struct Collect {
             BatchScratch::History& q;
-            Collect(BatchScratch::History& h, int cap) : q(h) {
+            Mistral5Model& model;
+            bool tp_flushed = false;
+            Collect(BatchScratch::History& h, Mistral5Model& m, int cap) : q(h), model(m) {
                 q.on = true, q.cap = cap;
                 q.items.clear(), q.tok.clear(), q.pos.clear();
                 q.rows = 0;
             }
             ~Collect() {
+                if (!tp_flushed && model.tp_leader()) {
+                    TpHeader hf{};
+                    hf.op = (uint8_t) TpOp::HistoryFlush;
+                    hf.flags = 1u;
+                    (void) model.tp_send(hf, nullptr, 0, false);
+                }
                 q.on = false;
                 q.items.clear(), q.tok.clear(), q.pos.clear();
                 q.rows = 0;
             }
-        } collect(b.hist, std::min(kHistoryRows, b.w.R));
+        } collect(b.hist, m_, hist_cap);
         const model::Result r = collect_draft_batch<model::Result>(
             count,
             [&](int i) -> model::Result {
@@ -219,6 +274,13 @@ model::Result Session::draft_batch(model::ModelSession* const* peers, const int3
             },
             [&](std::string& herr) {
                 b.hist.on = false;
+                collect.tp_flushed = true;
+                if (m_.tp_leader()) {
+                    TpHeader hf{};
+                    hf.op = (uint8_t) TpOp::HistoryFlush;
+                    hf.flags = 0u;
+                    if (!m_.tp_send(hf, nullptr, 0, false, &herr)) return false;
+                }
                 return history_flush(herr);   // the settled slots' rows, also when a later slot failed
             },
             [&] {
@@ -264,10 +326,66 @@ model::Result Session::draft_batch(model::ModelSession* const* peers, const int3
     stage_row_kv(slot, true);
     cudaEventRecord(b.stage_ev[slot], stream_);
     if (!m_.experts()->begin_window(stream_, err, true)) return fail(err);
+    static const bool draft_batch_graph_on = [] {
+        if (const char* e = std::getenv("MISTRAL5_DRAFT_BATCH_GRAPH")) return e[0] != '0';
+        int d = 0, maj = 0, min = 0;
+        return cudaGetDevice(&d) == cudaSuccess &&
+               cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, d) == cudaSuccess &&
+               cudaDeviceGetAttribute(&min, cudaDevAttrComputeCapabilityMinor, d) == cudaSuccess &&
+               maj == 12 && min == 1;
+    }();
+    static const size_t max_dr_graphs = [] {
+        if (const char* e = std::getenv("MISTRAL5_DRAFT_BATCH_GRAPHS")) {
+            const int v = std::atoi(e);
+            return v > 0 ? (size_t) v : (size_t) 0;
+        }
+        return (size_t) 64;
+    }();
+    const uint64_t dkey = ((uint64_t) most_keys << 16) | ((uint64_t) most << 8) | (uint64_t) rows;
+    TpGraphMode gmode = TpGraphMode::Direct;
+    if (m_.tp_active() && draft_batch_graph_on && max_dr_graphs > 0 && m_.tp_graph_ok() && m_.experts()->all_on_card() && !adapted_) {
+        const auto it = b.dr.graphs.find(dkey);
+        if (it != b.dr.graphs.end()) gmode = TpGraphMode::Replay;
+        else gmode = TpGraphMode::CaptureAndLaunch;
+    }
+    if (m_.tp_leader()) {
+        std::vector<TpDraftBatchItem> items((size_t) rows);
+        for (int r = 0; r < rows; ++r) {
+            const int i = at[(size_t) r];
+            items[(size_t) r] = TpDraftBatchItem{on[(size_t) r]->slot_id(), anchors[i], pos[i], segs_[(size_t) r].keys,
+                                                 on[(size_t) r]->ds_.pending, 0};
+        }
+        TpHeader h{};
+        h.op = (uint8_t) TpOp::DraftBatch;
+        h.flags = (uint8_t) gmode;
+        h.slot = (uint16_t) slot_id_;
+        h.aux = (uint32_t) rows;
+        h.pos = most_keys;
+        h.key = (uint64_t) most;
+        if (!m_.tp_send(h, items.data(), items.size() * sizeof(TpDraftBatchItem), false, &err)) return fail(err);
+    }
     try {
         const bk::PdlScope pdl(true, true);
         m_.bump_batch_round_gen();
-        draft_rows(rows, most, most_keys);
+        if (gmode == TpGraphMode::Replay) {
+            auto it = b.dr.graphs.find(dkey);
+            b.dr.graph_lru.splice(b.dr.graph_lru.begin(), b.dr.graph_lru, it->second.second);
+            if (!it->second.first.launch(stream_, err)) return fail(err);
+        } else if (gmode == TpGraphMode::CaptureAndLaunch) {
+            if (max_dr_graphs > 0 && b.dr.graphs.size() >= max_dr_graphs && !b.dr.graph_lru.empty()) {
+                const uint64_t victim = b.dr.graph_lru.back();
+                b.dr.graph_lru.pop_back();
+                b.dr.graphs.erase(victim);
+            }
+            core::CapturedGraph gr;
+            if (!gr.begin(stream_, err)) return fail(err);
+            draft_rows(rows, most, most_keys);
+            if (!gr.end(stream_, err) || !gr.launch(stream_, err)) return fail(err);
+            b.dr.graph_lru.push_front(dkey);
+            b.dr.graphs.emplace(dkey, std::make_pair(std::move(gr), b.dr.graph_lru.begin()));
+        } else {
+            draft_rows(rows, most, most_keys);
+        }
     } catch (const std::exception& e) {
         return fail(e.what());
     }
@@ -298,7 +416,8 @@ void Session::draft_step(int j, int64_t keys) {
     mx8(w, mt.eh, ds_.cat, 1, ds_.x);
     bk::rms_norm_rows(ds_.x, mt.moe.norm, 1, E, eps, w.xr, stream_);
     const bool ring = j == 0 && m_.experts()->draft_ram_step0();
-    const bool fused_moe = mt.moe.lat_up.mx8.w != nullptr && m_.experts()->all_on_card() && g_.n_latent == 768;
+    const bool fused_moe = !m_.tp_active() && mt.moe.lat_up.mx8.w != nullptr && m_.experts()->all_on_card() && g_.n_latent == 768;
+    const bool tp_side_done = m_.tp_side_reduce_on() && m_.experts()->all_on_card();
     cudaEventRecord(fork_ev_, stream_);
     cudaStreamWaitEvent(side_, fork_ev_, 0);
     std::swap(stream_, side_);
@@ -306,18 +425,58 @@ void Session::draft_step(int j, int64_t keys) {
         const bk::PdlScope pdl(true, true);
         const int32_t* fids = moe_route(w, mt.moe, w.xr, 1, ring);
         decode_own_fused(w, mt.moe, 1, fids, w.routed);
+    } else if (tp_side_done) {
+        const bk::PdlScope pdl(true, true);
+        const int32_t* fids = moe_route(w, mt.moe, w.xr, 1, ring);
+        decode_own_tp_sum(w, mt.moe, 1, fids, w.latn);
+        m_.tp_side_all_reduce_decode(w.latn, (size_t) g_.n_latent, stream_);
+        bk::rms_norm_rows(w.latn, mt.moe.lat_norm, 1, g_.n_latent, eps, w.lat, stream_);
+        if (mt.moe.lat_up.mx8.w) {
+            bk::native_quantize_q8_1(w.lat, w.exq, g_.n_latent, 1, stream_);
+            bk::native_mxfp8_mmvq(mt.moe.lat_up.mx8.w, w.exq, w.routed, g_.n_latent, E, 1, stream_);
+        } else {
+            bf16(w, mt.moe.lat_up.w, E, g_.n_latent, w.lat, 1, w.routed, E);
+        }
+    } else if (m_.tp_active() && m_.experts()->all_on_card()) {
+        const bk::PdlScope pdl(true, true);
+        const int32_t* fids = moe_route(w, mt.moe, w.xr, 1, ring);
+        decode_own_tp_sum(w, mt.moe, 1, fids, w.upd + (size_t) E);
     } else {
         moe_start(w, mt.moe, w.xr, 1, ring);
+        if (m_.tp_active()) {
+            if (ring && m_.experts()->off_card()) m_.experts()->merge(mt.moe.layer, 1, w.ex_rows, stream_, nullptr, 0);
+            latent_sum(w.ex_rows, w.rw, 1, g_.n_used, g_.n_latent, w.upd + (size_t) E, stream_);
+        }
     }
     std::swap(stream_, side_);
     cudaEventRecord(join_ev_, side_);
     bk::rms_norm_rows(ds_.x, mt.attn_norm, 1, E, eps, w.xa, stream_);
     sdsa(w, mt.sdsa, mtp_cache_, w.xa, 1, pos, keys, w.upd);
+    if (m_.tp_active()) m_.tp_all_reduce_decode(w.upd, (size_t) E, stream_);
     bk::add_rms_norm(ds_.x, w.upd, nullptr, mt.ffn_norm, 1, E, eps, ds_.res, w.xf, stream_);
     window_mlp(w, mt.moe.sh_up, mt.moe.sh_down, 1);
-    cudaStreamWaitEvent(stream_, join_ev_, 0);
-    if (!fused_moe) moe_finish(w, mt.moe, 1, ring, w.routed);
-    else bk::pdl_state().plain = 1;
+    if (m_.tp_active()) {
+        if (tp_side_done) {
+            m_.tp_all_reduce_decode(w.upd, (size_t) E, stream_);
+            cudaStreamWaitEvent(stream_, join_ev_, 0);
+            bk::pdl_state().plain = 1;
+        } else {
+            cudaStreamWaitEvent(stream_, join_ev_, 0);
+            float* lat_sum = w.upd + (size_t) E;
+            m_.tp_all_reduce_decode(w.upd, (size_t) (E + g_.n_latent), stream_);
+            bk::rms_norm_rows(lat_sum, mt.moe.lat_norm, 1, g_.n_latent, eps, w.latn, stream_);
+            if (mt.moe.lat_up.mx8.w) {
+                bk::native_quantize_q8_1(w.latn, w.exq, g_.n_latent, 1, stream_);
+                bk::native_mxfp8_mmvq(mt.moe.lat_up.mx8.w, w.exq, w.routed, g_.n_latent, E, 1, stream_);
+            } else {
+                bf16(w, mt.moe.lat_up.w, E, g_.n_latent, w.latn, 1, w.routed, E);
+            }
+        }
+    } else {
+        cudaStreamWaitEvent(stream_, join_ev_, 0);
+        if (!fused_moe) moe_finish(w, mt.moe, 1, ring, w.routed);
+        else bk::pdl_state().plain = 1;
+    }
     bk::add_rms_norm(w.routed, w.upd, ds_.res, mt.norm, 1, E, eps, nullptr, w.hn, stream_);
     const Mx8& head = m_.draft_head();
     float* lp = ds_.lp + (size_t) j * bk::kLogprobStride;
@@ -360,12 +519,29 @@ model::Result Session::draft_begin(int32_t anchor, int64_t pos, int n) {
     if (!m_.experts()->begin_window(stream_, err, true)) return {model::Status::Error, "mistral5: the drafter: " + err};
     const int64_t keys = keys_of(pos + base_n - 2);
     const uint64_t key = draft_graph_key(keys, base_n, m_.experts()->draft_ram_step0(), m_.experts()->off_card());
+    TpGraphMode gmode = TpGraphMode::Direct;
+    if (m_.tp_graph_ok()) {
+        if (ds_.graphs.find(key) != ds_.graphs.end()) gmode = TpGraphMode::Replay;
+        else if (ds_.direct.insert(key).second || ds_nocapture_.count(key) != 0) gmode = TpGraphMode::Direct;
+        else gmode = TpGraphMode::CaptureAndLaunch;
+    }
+    if (m_.tp_leader()) {
+        TpHeader h{};
+        h.op = (uint8_t) TpOp::DraftBegin;
+        h.flags = (uint8_t) gmode;
+        h.slot = (uint16_t) slot_id_;
+        h.aux = (uint32_t) base_n;
+        h.pos = pos;
+        h.key = key;
+        if (!m_.tp_send(h, &anchor, sizeof(anchor), false, &err))
+            return {model::Status::Error, "mistral5: the drafter: " + err};
+    }
     try {
         const bk::PdlScope pdl(true, true);
-        auto it = ds_.graphs.find(key);
-        if (it != ds_.graphs.end()) {
-            if (!it->second.launch(stream_, err)) return {model::Status::Error, "mistral5: the drafter: " + err};
-        } else if (ds_.direct.insert(key).second || ds_nocapture_.count(key) != 0) {
+        if (gmode == TpGraphMode::Replay) {
+            if (!ds_.graphs.find(key)->second.launch(stream_, err))
+                return {model::Status::Error, "mistral5: the drafter: " + err};
+        } else if (gmode == TpGraphMode::Direct) {
             draft_chain(base_n, keys);
         } else {
             bool stale_bucket = false;
@@ -376,11 +552,19 @@ model::Result Session::draft_begin(int32_t anchor, int64_t pos, int n) {
                 evict_graphs(keys);
             }
             core::CapturedGraph gr;
-            const core::CaptureRun ran = core::capture_or_direct(gr, stream_, [&] { draft_chain(base_n, keys); },
-                                                                 [&](std::string& e) { return core::capture_dropped(stream_, e); }, err);
-            if (ran == core::CaptureRun::Failed) return {model::Status::Error, "mistral5: the drafter: " + err};
-            if (ran == core::CaptureRun::Captured) ds_.graphs.emplace(key, std::move(gr));
-            else ds_nocapture_.insert(key);
+            if (m_.tp_active()) {
+                if (!gr.begin(stream_, err)) return {model::Status::Error, "mistral5: the drafter: " + err};
+                draft_chain(base_n, keys);
+                if (!gr.end(stream_, err) || !gr.launch(stream_, err))
+                    return {model::Status::Error, "mistral5: the drafter: " + err};
+                ds_.graphs.emplace(key, std::move(gr));
+            } else {
+                const core::CaptureRun ran = core::capture_or_direct(gr, stream_, [&] { draft_chain(base_n, keys); },
+                                                                     [&](std::string& e) { return core::capture_dropped(stream_, e); }, err);
+                if (ran == core::CaptureRun::Failed) return {model::Status::Error, "mistral5: the drafter: " + err};
+                if (ran == core::CaptureRun::Captured) ds_.graphs.emplace(key, std::move(gr));
+                else ds_nocapture_.insert(key);
+            }
         }
     } catch (const std::exception& e) {
         return {model::Status::Error, std::string("mistral5: the drafter: ") + e.what()};
@@ -422,20 +606,45 @@ model::Result Session::draft_end(int32_t* ids, float* conf, int max_n, int& n, c
             if (ds_.pos + j + 1 > m_.context() || !ensured(ds_.pos + j + 1).ok()) break;
             const int64_t keys = keys_of(ds_.pos + j - 1);
             const uint64_t key = draft_graph_key(keys, 0x80 | j, m_.experts()->draft_ram_step0(), m_.experts()->off_card());
+            TpGraphMode gmode = TpGraphMode::Direct;
+            if (m_.tp_graph_ok()) {
+                if (ds_.graphs.find(key) != ds_.graphs.end()) gmode = TpGraphMode::Replay;
+                else if (ds_.direct.insert(key).second || ds_nocapture_.count(key) != 0) gmode = TpGraphMode::Direct;
+                else gmode = TpGraphMode::CaptureAndLaunch;
+            }
+            if (m_.tp_leader()) {
+                TpHeader h{};
+                h.op = (uint8_t) TpOp::DraftTail;
+                h.flags = (uint8_t) gmode;
+                h.slot = (uint16_t) slot_id_;
+                h.aux = (uint32_t) j;
+                h.pos = keys;
+                h.key = key;
+                if (!m_.tp_send(h, nullptr, 0, false, &err))
+                    return {model::Status::Error, "mistral5: the drafter: " + err};
+            }
             try {
                 const bk::PdlScope pdl(true, true);
-                auto it = ds_.graphs.find(key);
-                if (it != ds_.graphs.end()) {
-                    if (!it->second.launch(stream_, err)) return {model::Status::Error, "mistral5: the drafter: " + err};
-                } else if (ds_.direct.insert(key).second || ds_nocapture_.count(key) != 0) {
+                if (gmode == TpGraphMode::Replay) {
+                    if (!ds_.graphs.find(key)->second.launch(stream_, err))
+                        return {model::Status::Error, "mistral5: the drafter: " + err};
+                } else if (gmode == TpGraphMode::Direct) {
                     draft_step(j, keys);
                 } else {
                     core::CapturedGraph gr;
-                    const core::CaptureRun ran = core::capture_or_direct(gr, stream_, [&] { draft_step(j, keys); },
-                                                                         [&](std::string& e) { return core::capture_dropped(stream_, e); }, err);
-                    if (ran == core::CaptureRun::Failed) return {model::Status::Error, "mistral5: the drafter: " + err};
-                    if (ran == core::CaptureRun::Captured) ds_.graphs.emplace(key, std::move(gr));
-                    else ds_nocapture_.insert(key);
+                    if (m_.tp_active()) {
+                        if (!gr.begin(stream_, err)) return {model::Status::Error, "mistral5: the drafter: " + err};
+                        draft_step(j, keys);
+                        if (!gr.end(stream_, err) || !gr.launch(stream_, err))
+                            return {model::Status::Error, "mistral5: the drafter: " + err};
+                        ds_.graphs.emplace(key, std::move(gr));
+                    } else {
+                        const core::CaptureRun ran = core::capture_or_direct(gr, stream_, [&] { draft_step(j, keys); },
+                                                                             [&](std::string& e) { return core::capture_dropped(stream_, e); }, err);
+                        if (ran == core::CaptureRun::Failed) return {model::Status::Error, "mistral5: the drafter: " + err};
+                        if (ran == core::CaptureRun::Captured) ds_.graphs.emplace(key, std::move(gr));
+                        else ds_nocapture_.insert(key);
+                    }
                 }
             } catch (const std::exception& e) {
                 return {model::Status::Error, std::string("mistral5: the drafter: ") + e.what()};

@@ -5,6 +5,7 @@
 // caches (session_forward.cpp, segs_). Every session runs on the model's one stream.
 #include "models/mistral5/session_internal.hpp"
 
+#include "basalt/core/cuda_fatal.hpp"
 #include "basalt/core/window_sync.hpp"
 #include "basalt/kernels/mx_vhead.hpp"
 #include "basalt/kernels/pdl.hpp"
@@ -30,7 +31,8 @@ bool Session::batch_captured() const {
                cudaDeviceGetAttribute(&min, cudaDevAttrComputeCapabilityMinor, d) == cudaSuccess &&
                maj == 12 && min == 1;
     }();
-    return on && batch_capture_ok_ && !adapted_ && m_.experts()->all_on_card();
+    // On TP=2, lockstep graph capture/replay is coordinated inside batch_forward()/tp_batch_decode().
+    return on && !m_.tp_active() && batch_capture_ok_ && !adapted_ && m_.experts()->all_on_card();
 }
 
 // The session's last window settled and its prompt's room back, as a window of its own starts.
@@ -119,6 +121,7 @@ bool Session::batch_stage(const model::BatchView& v, model::GraphLru<core::Captu
     segs_.clear();
     any_head_ = false;
     bool all_uniform = true;
+    int max_seg_rows = 0;
     const int rows0 = v.n > 0 ? v.w.segs[0].rows : 0;
     bool all_vhead_greedy = true;
     bool all_vhead_safe = true;
@@ -130,6 +133,7 @@ bool Session::batch_stage(const model::BatchView& v, model::GraphLru<core::Captu
         key.push_back((uint64_t) keys);
         any_head_ = any_head_ || v.head[i] > 0;
         all_uniform = all_uniform && sg.rows == rows0;
+        max_seg_rows = std::max(max_seg_rows, sg.rows);
         if (v.head[i] > 0) {
             const model::DecodeRequest& r = v.reqs[i];
             const bool no_mod = s->draws_.bias() == nullptr &&
@@ -150,10 +154,11 @@ bool Session::batch_stage(const model::BatchView& v, model::GraphLru<core::Captu
             all_vhead_safe = all_vhead_safe && safe;
         }
     }
-    batch_capture_ok_ = all_uniform && (rows0 == 1 || rows0 == 2);
+    batch_capture_ok_ = m_.tp_active() ? (max_seg_rows >= 1 && max_seg_rows <= 4)
+                                       : (all_uniform && (rows0 == 1 || rows0 == 2));
     const bool can_vh = any_head_ && m_.vproxy() && m_.vhead_scratch() &&
                         bk::mx_vhead_supported(g_.n_embd, (int) m_.head().rows, v.w.rows);
-    batch_vhead_ = (can_vh && all_vhead_greedy) ? 1 : ((can_vh && all_vhead_safe) ? 2 : 0);
+    batch_vhead_ = (can_vh && all_vhead_greedy) ? 1 : ((can_vh && all_vhead_safe && !m_.head_sharded()) ? 2 : 0);
     append_batch_graph_key(key, any_head_, m_.experts()->all_on_card());
     key.push_back((uint64_t) batch_vhead_);
     const int slot = (int) (b.stage_n++ % kStage);
@@ -211,7 +216,29 @@ void Session::stage_row_kv(int slot, bool mtp) {
 
 // On the leader: every row through the blocks (launches only), each segment's state its own session's.
 bool Session::batch_forward(const model::BatchView& v, std::string& err) {
+    const auto send_tp_batch = [&](TpOp op, int64_t pos_meta, uint8_t flags = 0) -> bool {
+        if (!m_.tp_leader()) return true;
+        const size_t nseg = segs_.size();
+        const size_t seg_b = nseg * sizeof(TpBatchSeg);
+        const size_t tok_b = (size_t) v.w.rows * sizeof(int32_t);
+        std::vector<uint8_t> payload(seg_b + 2 * tok_b);
+        auto* ps = reinterpret_cast<TpBatchSeg*>(payload.data());
+        for (size_t i = 0; i < nseg; ++i)
+            ps[i] = TpBatchSeg{segs_[i].s->slot_id(), segs_[i].row0, segs_[i].rows,
+                               i < (size_t) v.n ? v.head[i] : 0, segs_[i].pos, segs_[i].keys};
+        std::memcpy(payload.data() + seg_b, v.w.tokens.data(), tok_b);
+        std::memcpy(payload.data() + seg_b + tok_b, v.w.positions.data(), tok_b);
+        TpHeader h{};
+        h.op = (uint8_t) op;
+        h.flags = flags;
+        h.slot = (uint16_t) slot_id_;
+        h.aux = (uint32_t) v.w.rows;
+        h.pos = pos_meta;
+        h.key = (uint64_t) nseg;
+        return m_.tp_send(h, payload.data(), payload.size(), false, &err);
+    };
     if (batch_prompt_) {
+        if (!send_tp_batch(TpOp::BatchPrompt, (int64_t) prompt_->chunk_rows())) return false;
         Work& w = prompt_->work();
         try {
             const int E = g_.n_embd;
@@ -226,7 +253,7 @@ bool Session::batch_forward(const model::BatchView& v, std::string& err) {
                 Session* s = static_cast<Session*>(v.ss[i]);
                 const Seg& sg = segs_[(size_t) i];
                 const float* hx = w.hn + (size_t) (sg.row0 + sg.rows - h) * E;
-                mx8(m_.batch().w, m_.head(), hx, h, s->logits_);
+                run_head(m_.batch().w, hx, h, s->logits_, 0);
             }
             if (m_.mtp()) {
                 // Save w.hn into disjoint w.routed before mtp_history (w.hn aliases w.proj when share==true)
@@ -263,12 +290,114 @@ bool Session::batch_forward(const model::BatchView& v, std::string& err) {
         }
         return check(err);
     }
-    Work& w = m_.batch().w;
+    BatchScratch& b = m_.batch();
+    Work& w = b.w;
+    if (!m_.tp_active()) {
+        try {
+            const bk::PdlScope pdl(true, true);   // the window's kernels launch in the shadow of the ones before them
+            embed_streams(m_.embedding(), w.io, v.w.rows, g_.n_embd, w.streams, stream_);
+            body(w, v.w.rows, any_head_ ? v.w.rows : 0, 0, true, -1, batch_vhead_);
+        } catch (const std::exception& e) {
+            err = e.what();
+            return false;
+        }
+        return check(err);
+    }
+    TpGraphMode gmode = TpGraphMode::Direct;
+    uint64_t gid = 0;
+    static const bool tp_batch_graph_on = [] {
+        if (const char* e = std::getenv("MISTRAL5_BATCH_GRAPH")) return e[0] != '0';
+        int d = 0, maj = 0, min = 0;
+        return cudaGetDevice(&d) == cudaSuccess &&
+               cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, d) == cudaSuccess &&
+               cudaDeviceGetAttribute(&min, cudaDevAttrComputeCapabilityMinor, d) == cudaSuccess &&
+               maj == 12 && min == 1;
+    }();
+    static const size_t max_tp_graphs = [] {
+        if (const char* e = std::getenv("MISTRAL5_TP_BATCH_GRAPHS")) {
+            const int v = std::atoi(e);
+            return v > 0 ? (size_t) v : (size_t) 0;
+        }
+        return (size_t) 128;
+    }();
+    std::vector<uint64_t> capture_key;
+    if (tp_batch_graph_on && max_tp_graphs > 0 && m_.tp_graph_ok() && batch_capture_ok_ && !adapted_ &&
+        m_.experts()->all_on_card()) {
+        constexpr size_t kMaxTpSeen = 512;
+        std::vector<uint64_t> gkey;
+        gkey.reserve(2 + segs_.size() * 4);
+        gkey.push_back((uint64_t) v.w.rows);
+        gkey.push_back(any_head_ ? (uint64_t) (1 + batch_vhead_) : 0u);
+        for (const Seg& sg : segs_) {
+            gkey.push_back((uint64_t) sg.s->slot_id());
+            gkey.push_back((uint64_t) sg.row0);
+            gkey.push_back((uint64_t) sg.rows);
+            gkey.push_back((uint64_t) sg.keys);
+        }
+        if (const auto it = b.tp_graph_ids.find(gkey); it != b.tp_graph_ids.end()) {
+            b.tp_graph_lru.splice(b.tp_graph_lru.begin(), b.tp_graph_lru, it->second.second);
+            gmode = TpGraphMode::Replay;
+            gid = it->second.first;
+        } else if (const auto sit = b.tp_seen.find(gkey); sit == b.tp_seen.end()) {
+            if (b.tp_seen.size() >= kMaxTpSeen && !b.tp_seen_lru.empty()) {
+                b.tp_seen.erase(b.tp_seen_lru.back());
+                b.tp_seen_lru.pop_back();
+            }
+            b.tp_seen_lru.push_front(gkey);
+            b.tp_seen.emplace(std::move(gkey), b.tp_seen_lru.begin());
+            gmode = TpGraphMode::Direct;
+        } else {
+            b.tp_seen_lru.splice(b.tp_seen_lru.begin(), b.tp_seen_lru, sit->second);
+            gmode = TpGraphMode::CaptureAndLaunch;
+            if (b.tp_graph_ids.size() < max_tp_graphs) {
+                gid = b.next_tp_graph_id++;
+            } else {
+                const std::vector<uint64_t> victim = std::move(b.tp_graph_lru.back());
+                b.tp_graph_lru.pop_back();
+                const auto vit = b.tp_graph_ids.find(victim);
+                gid = vit->second.first;
+                b.tp_graph_ids.erase(vit);
+                if (const auto vs = b.tp_seen.find(victim); vs != b.tp_seen.end()) {
+                    b.tp_seen_lru.erase(vs->second);
+                    b.tp_seen.erase(vs);
+                }
+            }
+            capture_key = std::move(gkey);
+        }
+    }
+    const uint8_t bflags = (uint8_t) (((uint8_t) gmode & 0x03u) | (any_head_ ? 0x04u : 0u) |
+                                      (((uint8_t) batch_vhead_ & 0x03u) << 3));
+    if (!send_tp_batch(TpOp::BatchDecode, (int64_t) gid, bflags)) return false;
     try {
-        const bk::PdlScope pdl(true, true);   // the window's kernels launch in the shadow of the ones before them
-        embed_streams(m_.embedding(), w.io, v.w.rows, g_.n_embd, w.streams, stream_);
-        body(w, v.w.rows, any_head_ ? v.w.rows : 0, 0, true, -1, batch_vhead_);
+        const bk::PdlScope pdl(true, true);
+        if (gmode == TpGraphMode::Replay) {
+            if (!b.tp_graphs.at(gid).launch(stream_, err)) return false;
+        } else if (gmode == TpGraphMode::Direct) {
+            embed_streams(m_.embedding(), w.io, v.w.rows, g_.n_embd, w.streams, stream_);
+            body(w, v.w.rows, any_head_ ? v.w.rows : 0, 0, true, -1, batch_vhead_);
+        } else {
+            core::CapturedGraph gr;
+            if (!gr.begin(stream_, err)) {
+                b.tp_graphs.erase(gid);
+                return false;
+            }
+            struct CaptureFlagScope {
+                bool& f;
+                explicit CaptureFlagScope(bool& ref) : f(ref) { f = true; }
+                ~CaptureFlagScope() { f = false; }
+            } cap_scope{b.tp_capturing};
+            embed_streams(m_.embedding(), w.io, v.w.rows, g_.n_embd, w.streams, stream_);
+            body(w, v.w.rows, any_head_ ? v.w.rows : 0, 0, true, -1, batch_vhead_);
+            if (!gr.end(stream_, err) || !gr.launch(stream_, err)) {
+                b.tp_graphs.erase(gid);
+                return false;
+            }
+            b.tp_graphs.insert_or_assign(gid, std::move(gr));
+            b.tp_graph_lru.push_front(capture_key);
+            b.tp_graph_ids.emplace(std::move(capture_key), std::make_pair(gid, b.tp_graph_lru.begin()));
+        }
     } catch (const std::exception& e) {
+        if (gmode == TpGraphMode::CaptureAndLaunch) b.tp_graphs.erase(gid);
         err = e.what();
         return false;
     }
@@ -481,11 +610,20 @@ bool Session::batch_draw_all(const model::BatchView& v, const int32_t** picks, s
 }
 
 bool Session::batch_end(std::optional<cudaError_t> synced) {
+    if (synced.has_value() && *synced != cudaSuccess)
+        (void) core::note_sticky_cuda_error(*synced, "mistral5 Session::batch_end");
     bool ok = synced.has_value() && *synced == cudaSuccess;
     std::string err;
     if (batch_prompt_ && prompt_) {
         std::string perr;
         if (!prompt_->end(stream_, perr)) ok = false;
+        if (m_.tp_leader()) {
+            TpHeader h{};
+            h.op = (uint8_t) TpOp::PromptEnd;
+            h.flags = prompt_->has_cached() ? 0u : 1u;
+            h.slot = (uint16_t) slot_id_;
+            (void) m_.tp_send(h, nullptr, 0, false);
+        }
     }
     if (ok && !batch_prompt_ && m_.experts()->failed(err)) ok = false;
     if (ok)

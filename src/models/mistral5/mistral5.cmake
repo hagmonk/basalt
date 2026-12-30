@@ -20,6 +20,7 @@ add_library(model_mistral5 STATIC src/models/mistral5/adapter.cpp src/models/mis
   src/models/mistral5/session_tp2_settle.cpp src/models/mistral5/session_tp2_draft.cpp
   src/models/mistral5/session_forward.cpp src/models/mistral5/session_mtp.cpp src/models/mistral5/session_batch.cpp src/models/mistral5/session_state.cpp
   src/models/mistral5/session_prompt.cpp src/models/mistral5/session_image_group.cpp src/models/mistral5/memory_plan.cpp
+  src/models/mistral5/dist_tp_worker.cpp
   src/models/mistral5/vision.cpp)
 target_include_directories(model_mistral5 PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src
   PRIVATE ${_gpu_include_directories} ${CMAKE_CURRENT_SOURCE_DIR}/src/program/tokenizer)
@@ -147,4 +148,24 @@ if(BUILD_TESTING)
   target_link_libraries(mistral5_tp2_parity PRIVATE model_mistral5 ${_gpu_runtime_target})
   basalt_gpu_test(NAME mistral5_tp2_parity COMMAND mistral5_tp2_parity)
   set_tests_properties(mistral5_tp2_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 900)
+  add_executable(mistral5_vhead_shard_test src/models/mistral5/vhead_shard_test.cpp)
+  target_include_directories(mistral5_vhead_shard_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/include)
+  target_link_libraries(mistral5_vhead_shard_test PRIVATE warnings)
+  basalt_embed_manifest(mistral5_vhead_shard_test)
+  basalt_cpu_test(NAME mistral5_vhead_shard_test COMMAND mistral5_vhead_shard_test)
+  add_executable(mistral5_sdsa_shard_test src/models/mistral5/sdsa_shard_test.cpp)
+  target_include_directories(mistral5_sdsa_shard_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/include)
+  target_link_libraries(mistral5_sdsa_shard_test PRIVATE warnings)
+  basalt_embed_manifest(mistral5_sdsa_shard_test)
+  basalt_cpu_test(NAME mistral5_sdsa_shard_test COMMAND mistral5_sdsa_shard_test)
+  add_executable(mistral5_dist_tp2_parity src/models/mistral5/dist_tp2_parity_test.cpp)
+  target_include_directories(mistral5_dist_tp2_parity PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${_gpu_include_directories})
+  target_link_libraries(mistral5_dist_tp2_parity PRIVATE model_mistral5 ${_gpu_runtime_target})
+  basalt_gpu_test(NAME mistral5_dist_tp2_parity COMMAND mistral5_dist_tp2_parity)
+  set_tests_properties(mistral5_dist_tp2_parity PROPERTIES TIMEOUT 600)
+  add_executable(mistral5_dist_tp2_xid31_regression src/models/mistral5/dist_tp2_xid31_regression_test.cpp)
+  target_include_directories(mistral5_dist_tp2_xid31_regression PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${_gpu_include_directories})
+  target_link_libraries(mistral5_dist_tp2_xid31_regression PRIVATE model_mistral5 ${_gpu_runtime_target})
+  basalt_gpu_test(NAME mistral5_dist_tp2_xid31_regression COMMAND mistral5_dist_tp2_xid31_regression)
+  set_tests_properties(mistral5_dist_tp2_xid31_regression PROPERTIES TIMEOUT 300)
 endif()

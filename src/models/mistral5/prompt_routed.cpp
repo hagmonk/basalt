@@ -140,6 +140,7 @@ int PromptPath::stage_of(int off) const { return routed_ ? std::min(off, kRouted
 // a layer the driver did not page-lock is one too (experts_routed). The split follows measured times and with it which experts the CPU
 // rounds, so a start whose text has to repeat reads in passes.
 const char* PromptPath::routed_unfit() const {
+    if (m_.tp_active()) return "2-node tensor parallelism is active";
     const core::ExpertTier* tier = m_.tier();
     if (core::current_device_unified_memory()) return "the card shares the host's memory";
     if (!tier || !tier->pool()) return "no CPU pool";

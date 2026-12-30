@@ -7,6 +7,7 @@
 #include "basalt/adapter/bank.hpp"
 #include "basalt/core/expert_tier.hpp"
 #include "basalt/core/pooled_kv.hpp"
+#include "basalt/core/tensor_comm.hpp"
 #include "basalt/kernels/tp_allreduce.hpp"
 #include "basalt/model/adapter.hpp"
 #include "basalt/model/batch_driver.hpp"
@@ -15,6 +16,7 @@
 #include "basalt/models/mistral5/kernels.hpp"
 #include "models/mistral5/pack.hpp"
 #include "models/mistral5/tp_experts.hpp"
+#include "models/mistral5/tp_protocol.hpp"
 #include "models/mistral5/tp_worker.hpp"
 #include "models/mistral5/vision.hpp"
 
@@ -118,6 +120,36 @@ public:
     const model::ModelDesc& desc() const override { return desc_; }
     int64_t context() const override { return ctx_; }
     model::PeerHooks* peer() const override;
+    bool is_tensor_worker() const override { return tp_.is_worker(); }
+    int run_tensor_worker(std::vector<std::unique_ptr<model::ModelSession>>& sessions) override;
+
+    bool tp_active() const { return tp_.active(); }
+    bool tp_leader() const { return tp_.is_leader(); }
+    bool is_dist_tp_worker() const { return tp_.is_worker(); }
+    int tp_size() const { return tp_.tp_size(); }
+    int tp_rank() const { return tp_.tp_rank(); }
+    bool tp_graph_ok() const { return !tp_.active() || tp_.supports_cuda_graph(); }
+    core::TensorComm& tp_comm() { return tp_; }
+    bool tp_side_reduce_on() const { return tp_.active() && tp_side_.active() && tp_side_reduce_; }
+    void tp_all_reduce(float* buf, size_t count, cudaStream_t stream) {
+        if (tp_.active()) tp_.all_reduce_sum(buf, count, stream);
+    }
+    void tp_all_reduce_decode(float* buf, size_t count, cudaStream_t stream) {
+        if (tp_.active()) tp_.all_reduce_sum_decode(buf, count, stream);
+    }
+    void tp_all_reduce_bf16(uint16_t* buf, size_t count, cudaStream_t stream) {
+        if (tp_.active()) tp_.all_reduce_sum_bf16(buf, count, stream);
+    }
+    void tp_all_reduce_i32(int32_t* buf, size_t count, cudaStream_t stream) {
+        if (tp_.active()) tp_.all_reduce_sum_i32(buf, count, stream);
+    }
+    void tp_side_all_reduce_decode(float* buf, size_t count, cudaStream_t stream) {
+        if (tp_side_.active()) tp_side_.all_reduce_sum_decode(buf, count, stream);
+    }
+    uint64_t next_tp_ckpt_id() { return ++tp_ckpt_seq_; }
+    bool tp_send(const TpHeader& h, const void* payload = nullptr, size_t payload_bytes = 0, bool wait_ack = false,
+                 std::string* err_out = nullptr);
+    void tp_apply_draft_ctx(int64_t at, const int32_t* ids, int64_t k, void* stream);
 
     const Pack& pack() const { return pack_; }
     int fd() const { return fd_; }   ///< the pack's descriptor, for positional reads through the file cache
@@ -136,9 +168,12 @@ public:
     const uint16_t* embedding() const { return embd_dev_; }
     const uint16_t* embedding_host() const { return embd_host_; }   ///< null when the table is in VRAM
     const Mx8& head(int rank = 0) const { return head_[rank]; }
+    bool head_sharded() const { return head_sharded_; }
+    float* vhead_pack() const { return vhead_pack_; }
+    float* head_local() const { return head_local_; }
     /// The MTP block's head: the rows of the draft vocabulary's tokens (draft_map: a row's token), else the whole head
     /// (draft_map null).
-    const Mx8& draft_head(int rank = 0) const { return dmap_[rank] ? dhead_[rank] : head_[rank]; }
+    const Mx8& draft_head(int rank = 0) const { return (dmap_[rank] || dhead_[rank].w) ? dhead_[rank] : head_[rank]; }
     const int32_t* draft_map(int rank = 0) const { return dmap_[rank]; }
     const uint8_t* head_screen(int rank = 0) const { return head_screen_[rank]; }
     /// The main head's 2-bit verify proxy (mx_vhead; null: none).
@@ -158,6 +193,7 @@ public:
     int device(int rank = 0) const { return rank == 0 ? device_ : dev1_; }
     const model::LoadRequest& flags() const { return flags_; }
     int drafts() const { return drafts_; }   ///< the MTP's drafts after an anchor (0: no drafting)
+    int window_cap() const { return window_cap_; }  ///< verify window cap (up to 8 for PLD+/tree, 1 when --spec < 2)
     core::ExpertTier* tier() const { return tier_.get(); }
     TierExperts* experts() const { return experts_.get(); }
     /// --gpu-mode tensor: the experts split between the pair's cards and RAM (null otherwise).
@@ -239,8 +275,19 @@ private:
     };
 
     float* small(const std::string& name, uint64_t floats, core::LoadPlan& reads, int file, std::string& err);
+    float* small_slice(const std::string& name, uint64_t total_floats, uint64_t off_floats, uint64_t floats,
+                       core::LoadPlan& reads, int file, std::string& err);
+    float* small_sections(const std::string& name, const std::vector<int64_t>& full_sec_rows, int64_t cols,
+                          core::LoadPlan& reads, int file, std::string& err);
     bool mx8(const std::string& name, int64_t rows, int64_t K, core::LoadPlan& reads, int file, Mx8& m, std::string& err);
+    bool mx8_sections(const std::string& name, const std::vector<int64_t>& full_sec_rows,
+                      const std::vector<bool>& slice_sec, int64_t K, core::LoadPlan& reads, int file, Mx8& m,
+                      std::string& err);
+    bool mx8_kslice(const std::string& name, int64_t rows, int64_t full_K, core::LoadPlan& reads, int file, Mx8& m,
+                    std::string& err);
     bool bf16(const std::string& name, int64_t rows, int64_t K, core::LoadPlan& reads, int file, Bf16& m, std::string& err);
+    bool bf16_sections(const std::string& name, const std::vector<int64_t>& full_sec_rows, int64_t K,
+                       core::LoadPlan& reads, int file, Bf16& m, std::string& err);
     bool ports(const std::string& b, const char* port, core::LoadPlan& reads, int file, Ports& p, std::string& err);
     bool sdsa(const std::string& b, core::LoadPlan& reads, int file, SdsaWeights& w, std::string& err);
     bool moe(const std::string& b, int layer, core::LoadPlan& reads, int file, MoeWeights& w, std::string& err);
@@ -248,6 +295,7 @@ private:
     void* dense_buf(uint64_t bytes);
     bool pack_paired_downs(int rank, std::string& err);
     bool draft_vocab(std::string& err);
+    bool read_output_rows(const int32_t* ids, int64_t count, uint8_t* dst_dev, cudaStream_t stream, std::string& err) const;
     bool open_tier(const model::LoadRequest& req, const Sizing& sizing, core::LoadPlan& reads, std::string& err);
 
     // model_tp2.cpp: --gpu-mode tensor
@@ -282,6 +330,12 @@ private:
     bool upload_ksplit_tp2(std::string& err);
 
     Pack pack_;
+    Geometry full_geo_{};
+    core::TensorTpConfig tp_cfg_{};
+    core::TensorComm tp_;
+    core::TensorComm tp_side_;
+    bool tp_side_reduce_ = false;
+    uint64_t tp_ckpt_seq_ = 0;
     adapter::Bank bank_;
     Geometry local_geo_;
     model::ModelDesc desc_;
@@ -303,6 +357,7 @@ private:
     bool mtp_ = false;
     bool kv_host_vmm_ = false;
     int drafts_ = 0;
+    int window_cap_ = 1;
     std::vector<void*> dev_[2];
     uint8_t* dense_arena_ = nullptr;
     uint64_t dense_arena_bytes_ = 0;
@@ -310,8 +365,13 @@ private:
     uint16_t* embd_host_ = nullptr;
     uint16_t* embd_dev_ = nullptr;
     Mx8 head_[2];
+    bool head_sharded_ = false;
+    uint64_t output_file_off_ = 0;
+    float* vhead_pack_ = nullptr;        // [window_rows()][256]: TP=2 sharded mx_vhead top-64 all-reduce buffer
+    float* head_local_ = nullptr;        // [window_rows()][head_[0].rows]: TP=2 local vocab-shard logits buffer
     Mx8 dhead_[2];
     int32_t* dmap_[2] = {};
+    std::vector<int32_t> dmap_host_;
     uint8_t* head_screen_[2] = {};       // the draft head's 2-bit copy (mx_screen)
     uint8_t* vproxy_[2] = {};            // the main head's 2-bit verify proxy (mx_vhead)
     void* vhead_scr_ = nullptr;          // its scratch on one card
@@ -360,7 +420,7 @@ std::string& draft_vocab_file();
 /// --diag-tensor-link p2p|host (empty: p2p when the cards reach each other), set while the flags are read.
 std::string& tensor_link_mode();
 /// A session over `model`; null with `err` set.
-std::unique_ptr<model::ModelSession> make_session(Mistral5Model& model, std::string& err);
+std::unique_ptr<model::ModelSession> make_session(Mistral5Model& model, std::string& err, int slot_id = 0);
 /// The device bytes of a position's cells (every cache's, side by side) and of a slot's own state and graphs.
 uint64_t cell_bytes(const Geometry& g, KvFmt kv, bool mtp);
 uint64_t slot_bytes(const Geometry& g, bool mtp, int rows);
@@ -397,7 +457,7 @@ core::ExpertTier::Reserve tier_reserve(const Sizing& sizing);
 /// such kernel, or beside them the `free` bytes the weights leave would not hold the reserve, the context and the fewest
 /// expert slots the tier opens with (or the `expert_cache` the user gave).
 uint64_t vhead_bytes(const Geometry& g, const std::vector<ExpertLayer>& experts, const Sizing& sizing,
-                     int expert_cache, uint64_t free, uint64_t reserve);
+                     int expert_cache, uint64_t free, uint64_t reserve, int64_t head_rows_override = 0);
 /// The MTP head's draft-vocabulary token list (--draft-vocab FILE, else the shipped one; none or no list: empty, the whole
 /// head), cut to a multiple of 16, with the list's `path` and a `note` on a list skipped. A non-empty return is the error.
 std::string read_draft_ids(int n_vocab, std::vector<int32_t>& ids, std::string& path, std::string& note);

@@ -94,6 +94,18 @@ void latent_combine(const float* e, const float* w, int rows, int k, int width, 
 /// Same as latent_combine, emitting q8_1 rows directly (eliminates FP32 round-trip + native_quantize_q8_1 in decode).
 void latent_combine_q8(const float* e, const float* w, int rows, int k, int width, const float* norm, float eps,
                        void* out_q8, void* stream);
+/// out[r] = sum_j w[r][j] e[r * k + j] (j in slot order) without RMSNorm, for tensor-parallel all-reduce before norm.
+void latent_sum(const float* e, const float* w, int rows, int k, int width, float* out, void* stream);
+/// Same as latent_sum, reading BF16 expert rows.
+void latent_sum_from_bf16(const uint16_t* e, const float* w, int rows, int k, int width, float* out, void* stream);
+/// Same as latent_sum, storing the partial weighted sum as BF16 for fused ncclBfloat16 prefill all-reduce.
+void latent_sum_bf16(const float* e, const float* w, int rows, int k, int width, uint16_t* out_bf16, void* stream);
+/// Same as latent_sum_bf16, reading BF16 expert rows (matches MISTRAL5_EX_ROWS_BF16 for rows > 512 on TP=2).
+void latent_sum_bf16_from_bf16(const uint16_t* e, const float* w, int rows, int k, int width, uint16_t* out_bf16,
+                               void* stream);
+/// RMSNorm of BF16 rows [rows][width] (FP32 accumulation & norm weights) directly into BF16 out_bf16 [rows][width].
+void rms_norm_bf16_rows(const uint16_t* x_bf16, const float* norm, int rows, int width, float eps, uint16_t* out_bf16,
+                        void* stream);
 /// Same as latent_combine, emitting BF16 rows directly (eliminates FP32 round-trip + f32_to_bf16 in prefill).
 void latent_combine_bf16(const float* e, const float* w, int rows, int k, int width, const float* norm, float eps,
                          uint16_t* out_bf16, void* stream);
@@ -398,6 +410,17 @@ void idx_scores_u8(const float* qf, const float* qw, const int32_t* pos, int row
                    int64_t max_keys, uint8_t* scores, int64_t ld, void* stream);
 void idx_topk_u8(const uint8_t* scores, int64_t ld, const int32_t* pos, int rows, int top_k, int64_t max_keys,
                  int32_t* sel, void* stream);
+/// TP=2 key-range sharded decode SDSA indexer helpers:
+/// Score keys in `[key_start, key_end)` into `scores[r * ld + (k - key_start)]` (clamped by `pos[r] + 1`).
+void idx_scores_range(const float* qf, const float* qw, const int32_t* pos, int rows, int heads, int top_k,
+                      const SdsaCache& c, int64_t key_start, int64_t key_end, float* scores, int64_t ld, void* stream);
+/// Select local top-`top_k` over `[key_start, key_end)` and pack `(score, float(global_key_id))` into `pack_buf`
+/// laid out as `[scores: rows * 2 * top_k][ids_f: rows * 2 * top_k]` (peer half zeroed for FP32 all-reduce sum).
+void idx_topk_range_pack(const float* scores, int64_t ld, const int32_t* pos, int rows, int top_k, int64_t key_start,
+                         int64_t key_end, int tp_rank, int32_t* local_sel, void* scratch, float* pack_buf,
+                         void* stream);
+/// Merge both ranks' local top-`top_k` candidates from `pack_buf` (after FP32 all-reduce sum) into global `sel`.
+void idx_merge_topk_pairs(const float* pack_buf, const int32_t* pos, int rows, int top_k, int32_t* sel, void* stream);
 /// Each scored row's top_k keys (the larger score first; the lower position wins a tie) into sel [rows][top_k], in
 /// position order; a row with at most top_k keys takes keys 0..pos[r]. `max_keys` bounds pos[r] + 1. A long row among few
 /// is selected over several blocks, with the same result as one block.
@@ -616,21 +639,28 @@ void swizzle_ue8m0_128x4(const uint8_t* src, uint8_t* dst, int rows, int k_block
 void quantize_bf16_to_nvfp4_lt(const uint16_t* x, int rows, int K, uint8_t* codes, uint8_t* scales, void* stream);
 void relu2_bf16_to_mxfp8_lt(const uint16_t* x, int rows, int K, float cap, uint8_t* codes, uint8_t* scales, void* stream);
 
-void repack_mx4_down(const unsigned long long* blobs, int count, size_t off, void* stream);
-void repack_mx4_up(const unsigned long long* blobs, int count, size_t off, void* stream);
+void repack_mx4_down(const unsigned long long* blobs, int count, size_t off, void* stream, int n_ff_exp = 4096);
+void repack_mx4_up(const unsigned long long* blobs, int count, size_t off, void* stream, int n_ff_exp = 4096);
 void zeroskip_up_nm(const unsigned long long* grp_blob_ptr, const int32_t* grp_start, const int32_t* n_groups,
-                    const int32_t* ent_tok, int cap_groups, int cap_entries, const void* xq, void* ex_scr, void* stream);
+                    const int32_t* ent_tok, int cap_groups, int cap_entries, const void* xq, void* ex_scr, void* stream,
+                    int n_ff_exp = 4096);
 void zeroskip_relu2_down(const unsigned long long* grp_wt_ptr, const int32_t* grp_start, const int32_t* n_groups,
                          const int32_t* ent_dst, int cap_groups, int cap_entries, float cap,
-                         void* ex_scr, uint16_t* active_ids, int32_t* active_cnt, float* out, void* stream);
+                         void* ex_scr, uint16_t* active_ids, int32_t* active_cnt, float* out, void* stream,
+                         int n_ff_exp = 4096);
 void zeroskip_a37_moe(const unsigned long long* bp, const unsigned long long* wp,
                       const int32_t* gs, const int32_t* ng, const int32_t* ds, const int32_t* et, int np,
                       const void* xq, void* scr, uint16_t* ids, int32_t* cnt, float* out, void* stream,
-                      bool up_nm = false);
+                      bool up_nm = false, int n_ff_exp = 4096);
 void zeroskip_a37_moe_combine_q8(const unsigned long long* bp, const unsigned long long* wp,
                                  const int32_t* gs, const int32_t* ng, const int32_t* ds, const int32_t* et,
                                  int rows, int k, const void* xq, void* scr, uint16_t* ids, int32_t* cnt,
                                  const float* rw, const float* lat_norm, float eps, void* out_q8, void* stream,
-                                 bool up_nm = false);
+                                 bool up_nm = false, int n_ff_exp = 4096);
+void zeroskip_a37_moe_sum(const unsigned long long* bp, const unsigned long long* wp,
+                          const int32_t* gs, const int32_t* ng, const int32_t* ds, const int32_t* et,
+                          int rows, int k, const void* xq, void* scr, uint16_t* ids, int32_t* cnt,
+                          const float* rw, float* lat_partial, void* stream,
+                          bool up_nm = false, int n_ff_exp = 4096);
 
 }  // namespace basalt::models::mistral5

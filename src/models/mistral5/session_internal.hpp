@@ -26,6 +26,7 @@
 
 #include <functional>
 #include <limits>
+#include <list>
 #include <map>
 #include <memory>
 #include <set>
@@ -122,7 +123,10 @@ struct BatchScratch {
     struct {
         int32_t *io = nullptr, *io_h = nullptr;
         float *hin = nullptr, *cat = nullptr, *x = nullptr, *res = nullptr, *lp = nullptr, *lp_scr = nullptr;
+        float* lp_h = nullptr;
         void* screen = nullptr;
+        std::list<uint64_t> graph_lru;
+        std::unordered_map<uint64_t, std::pair<core::CapturedGraph, std::list<uint64_t>::iterator>> graphs;
     } dr;
     /// The MTP caches' rows of the slots a draft_batch settles, gathered into one call: each slot's rows (their states
     /// copied into dr.cat in order, their tokens and positions here) wait for history_flush.
@@ -152,6 +156,23 @@ struct BatchScratch {
     uint64_t stage_n = 0;
     std::vector<void*> bufs;
     model::BatchShared shared;
+    struct TpKeyHash {
+        size_t operator()(const std::vector<uint64_t>& k) const noexcept {
+            uint64_t h = 14695981039346656037ull;
+            for (uint64_t v : k) {
+                h ^= v;
+                h *= 1099511628211ull;
+            }
+            return (size_t) h;
+        }
+    };
+    std::unordered_map<uint64_t, core::CapturedGraph> tp_graphs;
+    std::list<std::vector<uint64_t>> tp_graph_lru;
+    std::unordered_map<std::vector<uint64_t>, std::pair<uint64_t, std::list<std::vector<uint64_t>>::iterator>, TpKeyHash> tp_graph_ids;
+    std::list<std::vector<uint64_t>> tp_seen_lru;
+    std::unordered_map<std::vector<uint64_t>, std::list<std::vector<uint64_t>>::iterator, TpKeyHash> tp_seen;
+    uint64_t next_tp_graph_id = 1;
+    bool tp_capturing = false;
     ~BatchScratch();
 };
 /// The shared scratch, the batch window's of `rows` rows for `context` positions (rows 0: none).
@@ -195,9 +216,10 @@ private:
 
 class Session final : public model::BatchSession {
 public:
-    explicit Session(Mistral5Model& m) : m_(m), g_(m.local_geo()) {}
+    explicit Session(Mistral5Model& m, int slot_id = 0) : m_(m), g_(m.local_geo()), slot_id_(slot_id) {}
     ~Session() override;
     bool init(std::string& err);
+    int slot_id() const { return slot_id_; }
 
     // session_decode.cpp
     model::Result decode_window(const model::DecodeRequest& r) override;
@@ -216,7 +238,9 @@ public:
     int max_window() const override { return m_.drafts() > 0 ? m_.drafts() + 1 : 1; }
     int max_verify_window() const override { return w_.R; }
     int max_lookup_window() const override {
-        return (m_.drafts() == kMaxDrafts || (m_.drafts() > 0 && !m_.tp2())) && w_.R > max_window() ? w_.R : max_window();
+        return (m_.drafts() == kMaxDrafts || (m_.drafts() > 0 && !m_.tp2() && !m_.tp_active())) && w_.R > max_window()
+                   ? w_.R
+                   : max_window();
     }
     int window_limit(int64_t pos) const override {
         // Use only already mapped KV pages for extra lookup rows. Crossing a page belongs to the normal reservation.
@@ -234,7 +258,7 @@ public:
     bool prompt_fold_headless() const override { return prompt_fold_window() <= kRows; }
     void between_requests() override;
     void end_prompt() override;
-    bool document_checkpoints() const override { return !m_.tp2(); }
+    bool document_checkpoints() const override { return !m_.tp2() && !m_.tp_active(); }
     bool copy_drafts() const override { return true; }
     std::pair<int, int> routed_experts() const override { return {g_.n_expert, g_.n_used}; }
     // the rounds shaped by what they measured: a draft row runs where the round's cost model says it pays (the drafter's
@@ -310,7 +334,7 @@ public:
     model::Result draft_batch(model::ModelSession* const* peers, const int32_t* anchors, const int64_t* pos, const int* n,
                               int count) override;
 
-    bool prefill_yieldable() const override { return !m_.tp2(); }
+    bool prefill_yieldable() const override { return !m_.tp2() && !m_.tp_active(); }
     // session_prompt.cpp
     model::Result prefill_chunk(const model::PrefillRequest& r) override;
     model::Result prompt_logprobs(const int32_t* tokens, int n, std::vector<float>& out) override;
@@ -329,7 +353,7 @@ public:
     void set_encode_yield(std::function<void()> cb) override { encode_yield_ = std::move(cb); }
     model::Result prefill_embeddings(const float* rows, int n_rows, int64_t pos, model::ImageGrid grid,
                                      const model::PrefillCallbacks&) override;
-    bool prefill_pictures_as_text() const override { return !m_.tp2() && !m_.adapters(); }
+    bool prefill_pictures_as_text() const override { return !m_.tp2() && !m_.tp_active() && !m_.adapters(); }
     bool prefill_image_groups() const override;
     model::Result prefill_image_group(const model::PrefillImageSpan* images, int n_images,
                                       const model::PrefillCallbacks& callbacks) override {
@@ -357,6 +381,7 @@ protected:
     bool batch_end(std::optional<cudaError_t> synced) override;
 
 private:
+    friend class Mistral5Model;
     friend class PromptPath;
     friend class TpPromptPath;
     /// A batch window's segment: its session's rows [row0, row0 + rows) at pos, its keys' bound.
@@ -387,7 +412,8 @@ private:
     void stage(Work& w, const int32_t* tokens, int rows, int64_t pos0);
     /// `vhead`: the head in its two stages, exact only on the rows a greedy pick or a list of at most kSamplerNarrowMax reads
     /// (1), or those and every row within kVheadDepth of the best (2: min_p with no top_k).
-    bool forward(const int32_t* tokens, int rows, int64_t pos0, int head, const float* embeds, std::string& err, int vhead = 0);
+    bool forward(const int32_t* tokens, int rows, int64_t pos0, int head, const float* embeds, std::string& err, int vhead = 0,
+                 const float* host_embeds = nullptr);
     /// The last window's logits exact on every row: the whole head again over the rows' states after a two-stage one.
     bool ensure_exact_logits(std::string& err);
     bool batch_logits_stale() const { return batch_logits_ != nullptr && batch_logits_gen_ != m_.batch_round_gen(); }
@@ -425,6 +451,37 @@ private:
     const int32_t* moe_route(Work& w, const MoeWeights& mw, const float* x, int rows, bool ring);
     void decode_own(Work& w, const MoeWeights& mw, int rows, const int32_t* ids);
     void decode_own_fused(Work& w, const MoeWeights& mw, int rows, const int32_t* ids, float* out);
+    void decode_own_tp_sum(Work& w, const MoeWeights& mw, int rows, const int32_t* ids, float* lat_partial);
+    void run_head(Work& w, const float* hx, int rows, float* out_logits, int vhead);
+
+    // dist_tp_worker.cpp: 2-node TensorComm lockstep worker handlers
+    bool tp_kv_back(int64_t positions, std::string& err);
+    void tp_kv_trim(int64_t positions);
+    bool tp_settle(int64_t pos, std::string& err);
+    bool tp_prompt_end(bool release_cached, std::string& err);
+    bool tp_history_flush(std::string& err);
+    void tp_set_stale(bool v) { stale_ = v; }
+    bool tp_forward(const int32_t* tokens, int rows, int64_t pos0, const float* host_embeds, TpGraphMode gmode,
+                    uint64_t key, std::string& err);
+    bool tp_prefill_pass(int64_t pos0, int rows, int R, int S, const int32_t* tokens, const float* embeds,
+                         bool score_head, std::string& err);
+    bool tp_draft_begin(int32_t anchor, int64_t pos, int n, TpGraphMode gmode, uint64_t key, std::string& err);
+    bool tp_draft_tail(int j, int64_t keys, TpGraphMode gmode, uint64_t key, std::string& err);
+    bool tp_draft_batch(Session* const* all_sessions, int total_slots, int most, int64_t most_keys,
+                        const TpDraftBatchItem* items, int count, TpGraphMode gmode, std::string& err);
+    bool tp_batch_decode(Session* const* all_sessions, int total_slots, int total_rows, const TpBatchSeg* segs,
+                         int seg_count, const int32_t* tokens, const int32_t* positions, TpGraphMode gmode,
+                         uint64_t gid, bool any_head, int vhead, std::string& err);
+    bool tp_batch_prompt(Session* const* all_sessions, int total_slots, int total_rows, int chunk_rows,
+                         const TpBatchSeg* segs, int seg_count, const int32_t* tokens, const int32_t* positions,
+                         std::string& err);
+    bool tp_exact_head(int row0, int n_rows, bool from_end, std::string& err);
+    bool tp_save_running(int64_t pos, std::vector<uint8_t>& out, std::string& err);
+    bool tp_restore_running(int64_t pos, const std::vector<uint8_t>& in, std::string& err);
+    bool tp_save_cells_local(int64_t positions, std::vector<core::ConversationBuffer>& out, std::string& err);
+    bool tp_restore_cells_local(int64_t positions, const std::vector<core::ConversationBuffer>& in, std::string& err);
+    bool tp_restore_cells(int64_t positions, const uint8_t* data, size_t bytes, std::string& err);
+    bool tp_copy_cells_from(const Session& from, int64_t positions, std::string& err);
     int chunk_from() const;
     model::Result read_image_group(const model::PrefillImageSpan* images, int n_images,
                                    const model::PrefillCallbacks& callbacks, const model::PrefillTextSpan* text);
@@ -503,6 +560,7 @@ private:
 
     Mistral5Model& m_;
     const Geometry& g_;
+    int slot_id_ = 0;
     TpRank1 r1_;
     int32_t* keep_d_[2] = {};                // device [1] per card: the head's keep mode (1 greedy, k > 1 top k, 0 all)
     int32_t* keep_h_ = nullptr;              // portable pinned [kStage]
