@@ -737,15 +737,16 @@ bool Session::sdsa(Work& w, const SdsaWeights& s, const SdsaCache& c, const floa
                 if (use_q8 && m_.tp_active() && tp_shard_idx && segs_.empty() && kb > 8192 && g_.top_k <= 4096) {
                     const int64_t kb_mid = ((kb / 2) + 63) & ~63LL;
                     const int64_t k_start = m_.tp_rank() == 0 ? 0 : kb_mid;
-                    const int64_t k_cnt = m_.tp_rank() == 0 ? kb_mid : (kb - kb_mid);
+                    const int64_t k_end = m_.tp_rank() == 0 ? kb_mid : kb;
+                    const int64_t ld_loc = std::max(kb_mid, kb - kb_mid);
                     const size_t pack_floats = (size_t) n * 4 * (size_t) g_.top_k;
-                    if (k_cnt >= g_.top_k && pack_floats + (size_t) n * (size_t) k_cnt <= (size_t) w.score_cap) {
+                    if ((k_end - k_start) >= g_.top_k && pack_floats + (size_t) n * (size_t) ld_loc <= (size_t) w.score_cap) {
                         float* pair_pack = scores;
                         float* loc_scores = scores + pack_floats;
                         idx_scores_range(w.qf + (size_t) r0 * H * g_.idx_dim, w.qw + (size_t) r0 * H, pos + r0, n, H,
-                                         g_.top_k, sc, k_start, k_cnt, loc_scores, k_cnt, stream_);
-                        idx_topk_range_pack(loc_scores, k_cnt, pos + r0, n, g_.top_k, k_start, k_cnt, m_.tp_rank(),
-                                            pair_pack, w.top_scr, stream_);
+                                         g_.top_k, sc, k_start, k_end, loc_scores, ld_loc, stream_);
+                        idx_topk_range_pack(loc_scores, ld_loc, pos + r0, n, g_.top_k, k_start, k_end, m_.tp_rank(),
+                                            selected, w.top_scr, pair_pack, stream_);
                         m_.tp_all_reduce(pair_pack, pack_floats, stream_);
                         idx_merge_topk_pairs(pair_pack, pos + r0, n, g_.top_k, selected, stream_);
                         window_attend(r0, n, sc, kb, nullptr);
