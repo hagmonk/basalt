@@ -18,7 +18,7 @@ struct TensorTpConfig {
     int tp_rank = 0;
     std::string master_addr = "127.0.0.1:29560";
     std::string backend = "nccl";   // "nccl" (default, CUDA-graph capturable) or "tcp" (single-GPU 2-process test mode)
-    bool decode_bf16 = true;        // BASALT_TP_DECODE_BF16=1: BF16 wire precision for decode FP32 collectives (<=65536)
+    bool decode_bf16 = true;        // BASALT_TP_DECODE_BF16=1: BF16 wire precision for decode FP32 collectives (<=131072)
     int connect_timeout_s = 180;
 
     bool active() const { return tp_size > 1; }

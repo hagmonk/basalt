@@ -330,13 +330,15 @@ struct LoadedHarness {
 };
 
 std::unique_ptr<LoadedHarness> load_harness(const std::string& path) {
-    m5::draft_vocab_file() = "none";
+    const char* dv = std::getenv("DIST_TP2_PARITY_DRAFT_VOCAB");
+    m5::draft_vocab_file() = (dv && dv[0]) ? dv : "none";
     auto h = std::make_unique<LoadedHarness>();
     basalt::model::LoadRequest req{};
     req.paths = {path};
     const char* ctx = std::getenv("DIST_TP2_PARITY_CONTEXT");   // the worker process inherits it
     req.max_context = ctx ? std::atoi(ctx) : 2048;
-    req.sessions = 2;
+    const char* sess = std::getenv("DIST_TP2_PARITY_SESSIONS");
+    req.sessions = sess ? std::max(2, std::atoi(sess)) : 2;
     req.spec = 4;
     req.kv = "fp8";
     req.vram_reserve_given = true;
@@ -806,6 +808,117 @@ int run_long_pass(const char* argv0, const std::string& pack_path) {
     return 0;
 }
 
+std::string build_draft_vocab_file(int n_vocab = 256) {
+    char tmpl[] = "/tmp/basalt-m5-dist-tp2-dvocab-XXXXXX";
+    const int fd = ::mkstemp(tmpl);
+    if (fd < 0) die("mkstemp draft vocab failed");
+    FILE* fp = ::fdopen(fd, "wb");
+    if (!fp) die("fdopen draft vocab failed");
+    std::fprintf(fp, "# synthetic subset draft vocab (n_vocab=%d)\n", n_vocab);
+    for (int i = 0; i < 64; ++i) std::fprintf(fp, "%d\n", (i * 2) % n_vocab);
+    std::fclose(fp);
+    return tmpl;
+}
+
+struct Batch9Outputs {
+    std::vector<std::vector<int32_t>> drafts;
+    std::vector<std::vector<float>> logits;
+};
+
+Batch9Outputs run_batch9_suite(LoadedHarness& h) {
+    constexpr int V = 256, kSlots = 9;
+    if ((int) h.sessions.size() < kSlots) die("batch9 requires >= 9 sessions");
+    int dev = 0, maj = 0, min = 0;
+    const bool sm121 = cudaGetDevice(&dev) == cudaSuccess &&
+                       cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
+                       cudaDeviceGetAttribute(&min, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess &&
+                       maj == 12 && min == 1;
+    if (sm121) {
+        auto* s0 = h.sessions[0].get();
+        if (h.model.tp_active()) {
+            if (s0->round_rows(5) != 10 || s0->round_rows(8) != 16 || s0->round_rows(9) != 18)
+                die("TP=2 round_rows(5/8/9) did not scale to 10/16/18");
+        } else {
+            if (s0->round_rows(8) != 8 || s0->round_rows(9) != 9)
+                die("TP=1 round_rows(8/9) changed from 8/9");
+        }
+    }
+
+    int64_t pos[kSlots] = {};
+    int32_t anchors[kSlots] = {};
+    for (int i = 0; i < kSlots; ++i) {
+        const int n = 4 + (i % 4);
+        int32_t seed[8] = {};
+        for (int j = 0; j < n; ++j) seed[j] = (int32_t) ((i * 19 + j * 11 + 5) % V);
+        basalt::model::DecodeRequest r{};
+        r.tokens = seed;
+        r.n_tokens = n;
+        r.pos = 0;
+        r.next_token = &anchors[i];
+        if (auto res = h.sessions[(size_t) i]->decode_window(r); !res.ok())
+            die("batch9 seed decode " + std::to_string(i) + ": " + res.message);
+        pos[i] = n;
+    }
+
+    Batch9Outputs out;
+    out.drafts.resize(kSlots, std::vector<int32_t>(2, 0));
+    out.logits.resize(kSlots, std::vector<float>(V, 0.0f));
+    basalt::model::ModelSession* peers[kSlots] = {};
+    for (int i = 0; i < kSlots; ++i) peers[i] = h.sessions[(size_t) i].get();
+
+    // 3 rounds exercise Direct -> CaptureAndLaunch -> Replay for 9-row (>8-row slabbed mx_screen) draft_batch
+    // and 18-row (>65536-elem decode_bf16) decode_batch.
+    for (int round = 0; round < 3; ++round) {
+        for (int i = 0; i < kSlots; ++i) anchors[i] = (int32_t) ((i * 23 + round * 17 + 131) % V);
+        const int dn[kSlots] = {2, 2, 2, 2, 2, 2, 2, 2, 2};
+        if (auto res = peers[0]->draft_batch(peers, anchors, pos, dn, kSlots); !res.ok())
+            die("batch9 draft_batch: " + res.message);
+        for (int i = 0; i < kSlots; ++i) {
+            float conf[2] = {};
+            int got = 0;
+            if (auto res = peers[i]->draft_end(out.drafts[(size_t) i].data(), conf, 2, got, {}); !res.ok())
+                die("batch9 draft_end " + std::to_string(i) + ": " + res.message);
+            if (got != 2) die("batch9 expected 2 drafts, got " + std::to_string(got));
+        }
+        int32_t bt[kSlots][2] = {};
+        int32_t rt[kSlots][2] = {};
+        basalt::model::DecodeRequest breqs[kSlots]{};
+        for (int i = 0; i < kSlots; ++i) {
+            bt[i][0] = anchors[i];
+            bt[i][1] = (int32_t) ((anchors[i] + 7 + i) % V);
+            breqs[i].tokens = bt[i];
+            breqs[i].n_tokens = 2;
+            breqs[i].pos = pos[i];
+            breqs[i].row_tokens = rt[i];
+            breqs[i].logits = round == 2 ? out.logits[(size_t) i].data() : nullptr;
+        }
+        if (auto res = peers[0]->decode_batch(peers, breqs, kSlots); !res.ok())
+            die("batch9 decode_batch: " + res.message);
+        for (int i = 0; i < kSlots; ++i) pos[i] += 2;
+    }
+    return out;
+}
+
+int run_batch9_pass(const char* argv0, const std::string& pack_path, const char* label, float max_rel_l2, double min_cos,
+                    bool check_exact_drafts) {
+    Batch9Outputs ref, tp2;
+    run_both(argv0, pack_path, ref, tp2, run_batch9_suite);
+    std::printf("mistral5_dist_tp2_parity [%s]: comparing 9-slot (>8-row mx_screen + 18-row decode) TP=1 vs TP=2:\n", label);
+    bool all_ok = ref.logits.size() == tp2.logits.size();
+    for (size_t i = 0; i < ref.logits.size(); ++i) {
+        const std::string sl = "batch9_slot" + std::to_string(i);
+        all_ok &= compare_logits(sl.c_str(), ref.logits[i], tp2.logits[i], max_rel_l2, min_cos, true);
+        for (int32_t id : tp2.drafts[i])
+            if (id < 0 || id >= 256) die(std::string(label) + ": invalid batch9 draft id");
+        if (check_exact_drafts && ref.drafts[i] != tp2.drafts[i])
+            die(std::string(label) + ": batch9 draft_ids mismatch on slot " + std::to_string(i));
+    }
+    std::printf("  batch9_slot8_drafts (slab 2): ref=[%d,%d] tp2=[%d,%d]\n",
+                ref.drafts[8][0], ref.drafts[8][1], tp2.drafts[8][0], tp2.drafts[8][1]);
+    if (!all_ok) die(std::string(label) + ": batch9 logit parity failed");
+    return 0;
+}
+
 int run_parity_pass(const char* argv0, const std::string& pack_path, const char* pass_name, float max_rel_l2,
                     double min_cos, bool check_top1, bool check_exact_drafts = true) {
     SuiteOutputs ref, tp2;
@@ -874,6 +987,10 @@ int main(int argc, char** argv) {
     if (argc == 4 && std::string(argv[1]) == "--pass") {
         const std::string mode = argv[2];
         if (mode == "long") return run_long_pass(argv[0], argv[3]);
+        if (mode == "batch9_alg")
+            return run_batch9_pass(argv[0], argv[3], "batch9_algebraic", 1.5e-2f, 0.9998, true);
+        if (mode == "batch9_sm121")
+            return run_batch9_pass(argv[0], argv[3], "batch9_sm121", 4.5e-2f, 0.9990, false);
         if (mode == "algebraic")
             return run_parity_pass(argv[0], argv[3], "algebraic_mxfp8", 1.5e-2f, 0.9998, true, true);
         return run_parity_pass(argv[0], argv[3], "sm121_full_fastpaths", 4.5e-2f, 0.9990, true, false);
@@ -900,12 +1017,15 @@ int main(int argc, char** argv) {
     } cleanup{pack_path};
 
     const auto spawn_pass = [&](const char* mode, bool algebraic_env, const char* shard_head, const std::string& pack_path,
-                                const char* zeroskip = nullptr) {
+                                const char* zeroskip = nullptr, const char* dvocab_path = nullptr,
+                                int sessions_override = 0) {
         const pid_t pid = ::fork();
         if (pid < 0) die("fork failed");
         if (pid == 0) {
             ::setenv("MISTRAL5_TP_BATCH_GRAPHS", "2", 1);
             if (zeroskip) ::setenv("MISTRAL5_ZEROSKIP_DOWN", zeroskip, 1);
+            if (dvocab_path) ::setenv("DIST_TP2_PARITY_DRAFT_VOCAB", dvocab_path, 1);
+            if (sessions_override > 0) ::setenv("DIST_TP2_PARITY_SESSIONS", std::to_string(sessions_override).c_str(), 1);
             if (std::string(mode) == "long") ::setenv("DIST_TP2_PARITY_CONTEXT", std::to_string(kShippedShape.context).c_str(), 1);
             if (shard_head) ::setenv("MISTRAL5_TP_SHARD_HEAD", shard_head, 1);
             if (algebraic_env) {
@@ -934,17 +1054,22 @@ int main(int argc, char** argv) {
             die(std::string("parity pass '") + mode + "' (shard_head=" + (shard_head ? shard_head : "default") + ") failed");
     };
 
+    const std::string dvocab_path = build_draft_vocab_file();
+    const Cleanup dvocab_cleanup{dvocab_path};
+
     spawn_pass("algebraic", true, "0", pack_path);
     spawn_pass("algebraic", true, "1", pack_path);
+    spawn_pass("batch9_alg", true, "1", pack_path, nullptr, dvocab_path.c_str(), 9);
     if (prop.major == 12 && prop.minor == 1) {
         spawn_pass("sm121", false, "1", pack_path);
         spawn_pass("sm121", false, "1", pack_path, "0");   // experts in the pack's layout: the generic products, FP32 rows
+        spawn_pass("batch9_sm121", false, "1", pack_path, nullptr, dvocab_path.c_str(), 9);
         const std::string long_path = build_synthetic_pack(kShippedShape);
         const Cleanup long_cleanup{long_path};
         spawn_pass("long", false, "1", long_path);
     }
 
-    std::printf("mistral5_dist_tp2_parity: ALL 16/16 parity suites + MTP draft chains PASSED%s\n",
+    std::printf("mistral5_dist_tp2_parity: ALL 16/16 parity suites + 2/2 9-slot (>8-row mx_screen) batch suites + MTP draft chains PASSED%s\n",
                 prop.major == 12 && prop.minor == 1 ? " + 10/10 shipped-shape checks" : "");
     return 0;
 }

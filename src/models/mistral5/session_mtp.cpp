@@ -198,11 +198,16 @@ void Session::draft_rows(int rows, int n, int64_t keys) {
                    cudaDeviceGetAttribute(&min, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess &&
                    maj == 12 && min == 1;
         }();
-        if (screen_multi && rows >= 1 && rows <= 8 && m_.head_screen() && m_.draft_map() && b.dr.screen &&
+        if (screen_multi && rows >= 1 && m_.head_screen() && m_.draft_map() && b.dr.screen &&
             bk::mx_screen_supported(E)) {
             bk::native_quantize_q8_1(w.hn, w.xq, E, rows, stream_);
-            bk::mx_screen_top1_multi(m_.head_screen(), head.w, w.xq, E, head.rows, rows, m_.draft_map(), b.dr.screen,
-                                     pick, lp, nullptr, stream_);
+            const auto* xq_base = static_cast<const uint8_t*>(w.xq);
+            const size_t q8_row_bytes = bk::native_q8_1_bytes(E, 1);
+            for (int r0 = 0; r0 < rows; r0 += 8) {
+                const int slab = std::min(8, rows - r0);
+                bk::mx_screen_top1_multi(m_.head_screen(), head.w, xq_base + (size_t) r0 * q8_row_bytes, E, head.rows,
+                                         slab, m_.draft_map(), b.dr.screen, pick + r0, lp + r0, nullptr, stream_);
+            }
             continue;
         }
         mx8(w, head, w.hn, rows, b.logits);

@@ -178,7 +178,7 @@ struct TensorComm::Impl {
 #if !defined(_WIN32)
     NcclApi nccl;
     ncclComm_t comm = nullptr;
-    static constexpr size_t kDecodeBf16ScratchElems = 65536;
+    static constexpr size_t kDecodeBf16ScratchElems = 131072;
     uint16_t* decode_bf16_buf = nullptr;
 #endif
     float* tcp_local_h = nullptr;

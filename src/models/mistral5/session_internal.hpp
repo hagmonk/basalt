@@ -282,6 +282,16 @@ public:
                    maj == 12 && min == 1;
         }();
         if (!is_sm121 || slots <= 1) return m_.batch_rows();
+        if (m_.tp_active() && slots >= 5) {
+            static const int tp_cap5 = [] {
+                if (const char* e = std::getenv("MISTRAL5_TP_ROUND_ROWS_5")) return std::atoi(e);
+                if (const char* e = std::getenv("MISTRAL5_ROUND_ROWS_5")) return std::atoi(e);
+                return -24;
+            }();
+            if (tp_cap5 < 0) return std::min(m_.batch_rows(), std::max(slots, std::min(slots * 2, -tp_cap5)));
+            if (tp_cap5 > 0) return std::min(m_.batch_rows(), slots * tp_cap5);
+            return m_.batch_rows();
+        }
         static const int cap5 = [] {
             if (const char* e = std::getenv("MISTRAL5_ROUND_ROWS_5")) return std::atoi(e);
             return -8;
