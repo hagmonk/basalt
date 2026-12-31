@@ -457,7 +457,9 @@ core::ExpertTier::Reserve tier_reserve(const Sizing& sizing);
 /// such kernel, or beside them the `free` bytes the weights leave would not hold the reserve, the context and the fewest
 /// expert slots the tier opens with (or the `expert_cache` the user gave).
 uint64_t vhead_bytes(const Geometry& g, const std::vector<ExpertLayer>& experts, const Sizing& sizing,
-                     int expert_cache, uint64_t free, uint64_t reserve, int64_t head_rows_override = 0);
+                     int expert_cache, uint64_t free, uint64_t reserve);
+uint64_t vhead_bytes(const Geometry& g, const std::vector<ExpertLayer>& experts, const Sizing& sizing,
+                     int expert_cache, uint64_t free, uint64_t reserve, int64_t head_rows_override);
 /// The MTP head's draft-vocabulary token list (--draft-vocab FILE, else the shipped one; none or no list: empty, the whole
 /// head), cut to a multiple of 16, with the list's `path` and a `note` on a list skipped. A non-empty return is the error.
 std::string read_draft_ids(int n_vocab, std::vector<int32_t>& ids, std::string& path, std::string& note);

@@ -156,6 +156,11 @@ uint64_t vhead_bytes(const Geometry& g, const std::vector<ExpertLayer>& experts,
     return free >= room + reserve + bytes ? bytes : 0;
 }
 
+uint64_t vhead_bytes(const Geometry& g, const std::vector<ExpertLayer>& experts, const Sizing& sizing,
+                     int expert_cache, uint64_t free, uint64_t reserve) {
+    return vhead_bytes(g, experts, sizing, expert_cache, free, reserve, 0);
+}
+
 Mistral5Model::Mistral5Model() = default;
 
 Mistral5Model::~Mistral5Model() {
