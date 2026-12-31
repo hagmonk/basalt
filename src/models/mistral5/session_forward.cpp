@@ -860,6 +860,7 @@ bool sm121_ex_rows_bf16(bool reproducible) {
 
 void Session::moe(Work& w, const MoeWeights& mw, const float* x, int rows, bool ring, float* out, bool out_bf16) {
     const bool ex_bf16 = w.prompt_rows(rows) && rows >= 512 && !m_.adapters() && m_.experts()->all_on_card() &&
+                         prompt_ && prompt_->experts_write_bf16(mw.layer) &&
                          sm121_ex_rows_bf16(m_.flags().reproducible);
     moe_start(w, mw, x, rows, ring, false, ex_bf16);
     moe_finish(w, mw, rows, ring, out, nullptr, ex_bf16, out_bf16);
@@ -1324,6 +1325,7 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int o
                                   b.sdsa.idx_q.K % 128 == 0 && b.sdsa.idx_q.rows % 128 == 0 &&
                                   !touched(w, At::Q) && !touched(w, At::K) && !touched(w, At::V) &&
                                   prompt_->out_planes() != nullptr && prompt_->ln_planes() != nullptr &&
+                                  (b.moe.layer < 0 || prompt_->out_planes_outlive_experts()) &&
                                   ((size_t) rows * (size_t) E * 2u >= ((((size_t) rows * (size_t) E) + 255u) & ~(size_t) 255u) +
                                                                           (size_t) ((rows + 127) >> 7) * (size_t) ((((E >> 5) + 3) >> 2) << 9));
         const bool gdp_pre_lt = !fork && bf16_streams && b.b.kind == Kind::Gdp && rows >= 512 && prompt_ != nullptr &&

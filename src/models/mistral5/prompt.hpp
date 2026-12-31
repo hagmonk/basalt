@@ -172,11 +172,16 @@ public:
     uint16_t* h_base() const { return h_base_; }
     uint8_t* ln_planes() const { return ln_planes_; }
     void* out_planes() const { return out_act_; }
+    /// Whether planes written to out_planes() before the routed experts run are still there after them.
+    bool out_planes_outlive_experts() const { return out_act_ != nullptr && out_act_ != route_act_; }
     /// y [rows][ld_y] = x [rows][K] . w^T (w BF16 [n_out][K], K at most the model width) on the BF16 tensor cores.
     void bf16(const uint16_t* w, int64_t n_out, int64_t K, const float* x, int rows, float* y, int64_t ld_y, cudaStream_t st);
     void bf16_preq_out(const uint16_t* w, int64_t n_out, int64_t K, const uint16_t* x, int rows, void* y, int64_t ld_y,
                        bool out_bf16, cudaStream_t st);
     uint16_t* act_bf16() const { return act_; }
+    /// Whether layer `l`'s expert products can write BF16 rows: only the neuron-major SM121 kernels do. The generic
+    /// product takes FP32 rows alone and would store through a null pointer.
+    bool experts_write_bf16(int l) const;
     /// The router and the latent projection of the rows' normed inputs split into BF16 hi + lo planes (`x_hi`, `x_lo`
     /// [rows][n_embd], emitted directly by stream_step): lat [rows][n_latent] = x_hi . lat_down^T; the router's scores
     /// from x_hi + x_lo (two products, near-FP32), then its choice (ids, rw) as kernels::router_select makes it.

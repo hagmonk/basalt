@@ -8,6 +8,7 @@
 //   4. Continuous batching (decode_batch + draft_batch + graph LRU eviction across 2 slots)
 //   5. Multi-turn checkpoints (running_state / running_restored / save_cells / restore_cells + WorkerCellLru + raw TCP fallback)
 //   6. Batched short prompts (> batch_rows() -> PromptPath batch_prompt_ + TpOp::BatchPrompt) + follow-up decode
+//   7. (SM121) Whole prompts of 700 to 70,000 tokens at the shipped widths and top_k: the 8-bit indexer, several chunks
 #include "basalt/core/conversation_cache.hpp"
 #include "basalt/core/device_copy.hpp"
 #include "basalt/core/loader.hpp"
@@ -108,11 +109,21 @@ struct PackBuilder {
     }
 };
 
-std::string build_synthetic_pack() {
-    constexpr int E = 3072, FF = 4096, V = 256;
-    constexpr int N_HEAD = 4, HEAD_DIM = 256, IDX_HEADS = 4, IDX_DIM = 128, TOP_K = 128;
-    constexpr int GDP_HEADS = 8, GDP_N = 3, GDP_CONV = 4;
-    constexpr int N_EXP = 16, N_USED = 4, N_FF_EXP = 4096, LT = 768;
+// The widths that decide how the prompt path's scratch buffers share memory, and which kernels a prompt reaches. The
+// defaults keep the pack small and let short prompts reach the sparse selection.
+struct PackShape {
+    int top_k = 128, context = 4096;
+    int n_head = 4, gdp_heads = 8, n_ff = 4096, n_used = 4;
+};
+// Mistral 5 Nano's own. The 8-bit indexer past 32K keys runs at its top_k alone.
+constexpr PackShape kShippedShape{2048, 81920, 16, 24, 12288, 10};
+
+std::string build_synthetic_pack(const PackShape& shape = {}) {
+    constexpr int E = 3072, V = 256;
+    constexpr int HEAD_DIM = 256, IDX_HEADS = 4, IDX_DIM = 128;
+    constexpr int GDP_N = 3, GDP_CONV = 4;
+    constexpr int N_EXP = 16, N_FF_EXP = 4096, LT = 768;
+    const int FF = shape.n_ff, N_HEAD = shape.n_head, GDP_HEADS = shape.gdp_heads, N_USED = shape.n_used;
     constexpr int SHEXP_FF = 512;
     const int64_t q_cols = (int64_t) GDP_HEADS * m5::kGdpK;
     const int64_t k_cols = (int64_t) GDP_HEADS * GDP_N * m5::kGdpK;
@@ -224,13 +235,13 @@ std::string build_synthetic_pack() {
          << "\"mistral5.embedding_length\":" << E << ","
          << "\"mistral5.feed_forward_length\":" << FF << ","
          << "\"mistral5.vocab_size\":" << V << ","
-         << "\"mistral5.context_length\":4096,"
+         << "\"mistral5.context_length\":" << shape.context << ","
          << "\"mistral5.attention.layer_norm_rms_epsilon\":1e-5,"
          << "\"mistral5.attention.head_count\":" << N_HEAD << ","
          << "\"mistral5.attention.key_length\":" << HEAD_DIM << ","
          << "\"mistral5.attention.indexer.head_count\":" << IDX_HEADS << ","
          << "\"mistral5.attention.indexer.key_length\":" << IDX_DIM << ","
-         << "\"mistral5.attention.indexer.top_k\":" << TOP_K << ","
+         << "\"mistral5.attention.indexer.top_k\":" << shape.top_k << ","
          << "\"mistral5.attention.indexer.layer_norm_epsilon\":1e-6,"
          << "\"mistral5.gdp.head_count\":" << GDP_HEADS << ","
          << "\"mistral5.gdp.householder_count\":" << GDP_N << ","
@@ -323,7 +334,8 @@ std::unique_ptr<LoadedHarness> load_harness(const std::string& path) {
     auto h = std::make_unique<LoadedHarness>();
     basalt::model::LoadRequest req{};
     req.paths = {path};
-    req.max_context = 2048;
+    const char* ctx = std::getenv("DIST_TP2_PARITY_CONTEXT");   // the worker process inherits it
+    req.max_context = ctx ? std::atoi(ctx) : 2048;
     req.sessions = 2;
     req.spec = 4;
     req.kv = "fp8";
@@ -346,6 +358,7 @@ struct SuiteOutputs {
     std::vector<int32_t> exact_draft_ids;
     std::vector<float> embed_logits;
     std::vector<float> prefill_logits;
+    std::vector<float> prefill_long_logits;
     std::vector<int32_t> draft_ids;
     std::vector<float> verify_logits;
     std::vector<float> settle_partial_logits;
@@ -493,6 +506,30 @@ SuiteOutputs run_suite(LoadedHarness& h) {
         dr.next_token = &next;
         dr.logits = out.prefill_logits.data();
         if (auto res = s0->decode_window(dr); !res.ok()) die("decode after prefill_chunk: " + res.message);
+    }
+
+    // Past 1,024 rows the expert products change formats (NVFP4 latents, MXFP4 hidden rows), and the sparse attention
+    // block behind the first MoE reads planes written before those products. Another session keeps s0's state for the drafts.
+    {
+        std::vector<int32_t> long_p(1500);
+        for (size_t i = 0; i < long_p.size(); ++i) long_p[i] = (int32_t) ((i * 29 + (i >> 5) + 3) % V);
+        basalt::model::PrefillRequest pr{};
+        pr.tokens = long_p.data();
+        pr.n_tokens = (int) long_p.size();
+        pr.pos = 0;
+        if (auto res = s1->prefill_chunk(pr); !res.ok()) die("prefill_chunk 1500: " + res.message);
+
+        const int32_t last_tok = 17;
+        int32_t pick = 0;
+        out.prefill_long_logits.resize(V);
+        basalt::model::DecodeRequest dr{};
+        dr.tokens = &last_tok;
+        dr.n_tokens = 1;
+        dr.pos = (int64_t) long_p.size();
+        dr.next_token = &pick;
+        dr.logits = out.prefill_long_logits.data();
+        if (auto res = s1->decode_window(dr); !res.ok()) die("decode after prefill_chunk 1500: " + res.message);
+        s1->kv_trim(0);
     }
 
     out.draft_ids.resize(3);
@@ -649,6 +686,43 @@ SuiteOutputs run_suite(LoadedHarness& h) {
     return out;
 }
 
+// Whole prompts at the shipped selection width: the dense range, one chunk past it, the 8-bit indexer (more than 32,768
+// keys) and a read of several chunks. Each is followed by decode windows over the cells it wrote.
+constexpr int kLongPrompts[] = {700, 2500, 9000, 40000, 70000};
+
+std::vector<std::vector<float>> run_long_suite(LoadedHarness& h) {
+    constexpr int V = 256;
+    std::vector<std::vector<float>> out;
+    auto* s0 = h.sessions[0].get();
+    for (const int n : kLongPrompts) {
+        std::vector<int32_t> prompt((size_t) n);
+        std::mt19937 rng((uint32_t) n);
+        for (int32_t& t : prompt) t = (int32_t) (rng() % V);
+        basalt::model::PrefillRequest pr{};
+        pr.tokens = prompt.data();
+        pr.n_tokens = n;
+        pr.pos = 0;
+        pr.total_tokens = n;
+        if (auto res = s0->prefill_chunk(pr); !res.ok()) die("long prefill " + std::to_string(n) + ": " + res.message);
+        for (int step = 0; step < 3; ++step) {   // fixed tokens: both layouts decode the same rows
+            const int32_t tok = 17 + 31 * step;
+            int32_t next = 0;
+            basalt::model::DecodeRequest dr{};
+            dr.tokens = &tok;
+            dr.n_tokens = 1;
+            dr.pos = (int64_t) n + step;
+            dr.next_token = &next;
+            if (step != 1) {
+                out.emplace_back((size_t) V);
+                dr.logits = out.back().data();
+            }
+            if (auto res = s0->decode_window(dr); !res.ok()) die("decode after long prefill: " + res.message);
+        }
+        s0->kv_trim(0);
+    }
+    return out;
+}
+
 bool compare_logits(const char* label, const std::vector<float>& ref, const std::vector<float>& got, float max_rel_l2 = 1.5e-2f,
                     double min_cos = 0.9998, bool check_top1 = true) {
     if (ref.size() != got.size() || ref.empty()) die(std::string(label) + ": size mismatch");
@@ -675,16 +749,16 @@ bool compare_logits(const char* label, const std::vector<float>& ref, const std:
     return rel_l2 <= max_rel_l2 && cos_sim >= min_cos && (!check_top1 || argmax_r == argmax_g);
 }
 
-int run_parity_pass(const char* argv0, const std::string& pack_path, const char* pass_name, float max_rel_l2,
-                    double min_cos, bool check_top1, bool check_exact_drafts = true) {
-    SuiteOutputs ref;
+/// Run `suite` in this process at TP=1, then as rank 0 of a two-process TP=2 pair.
+template <class Outputs, class Suite>
+void run_both(const char* argv0, const std::string& pack_path, Outputs& ref, Outputs& tp2, Suite suite) {
     {
         ::unsetenv("BASALT_TP_SIZE");
         ::unsetenv("BASALT_TP_RANK");
         ::unsetenv("BASALT_TP_MASTER");
         ::unsetenv("BASALT_TP_BACKEND");
         auto h1 = load_harness(pack_path);
-        ref = run_suite(*h1);
+        ref = suite(*h1);
     }
 
     const uint16_t port = pick_free_port();
@@ -709,21 +783,41 @@ int run_parity_pass(const char* argv0, const std::string& pack_path, const char*
     ::setenv("BASALT_TP_RANK", "0", 1);
     ::setenv("BASALT_TP_MASTER", master.c_str(), 1);
     ::setenv("BASALT_TP_BACKEND", "tcp", 1);
-    SuiteOutputs tp2;
     {
         auto h0 = load_harness(pack_path);
-        tp2 = run_suite(*h0);
+        tp2 = suite(*h0);
     }
 
     int status = 0;
     if (::waitpid(pid, &status, 0) < 0 || !WIFEXITED(status) || WEXITSTATUS(status) != 0)
         die("TP=2 rank 1 worker exited abnormally");
+}
+
+int run_long_pass(const char* argv0, const std::string& pack_path) {
+    std::vector<std::vector<float>> ref, tp2;
+    run_both(argv0, pack_path, ref, tp2, run_long_suite);
+    std::printf("mistral5_dist_tp2_parity [sm121_long_context]: comparing TP=1 vs 2-process TP=2:\n");
+    bool all_ok = ref.size() == tp2.size();
+    for (size_t i = 0; all_ok && i < ref.size(); ++i) {
+        const std::string label = "prefill_" + std::to_string(kLongPrompts[i / 2]) + (i % 2 ? "_step2" : "_step0");
+        all_ok &= compare_logits(label.c_str(), ref[i], tp2[i], 4.5e-2f, 0.9990, true);
+    }
+    if (!all_ok) die("sm121_long_context: one or more logit parity checks failed");
+    return 0;
+}
+
+int run_parity_pass(const char* argv0, const std::string& pack_path, const char* pass_name, float max_rel_l2,
+                    double min_cos, bool check_top1, bool check_exact_drafts = true) {
+    SuiteOutputs ref, tp2;
+    run_both(argv0, pack_path, ref, tp2, run_suite);
 
     std::printf("mistral5_dist_tp2_parity [%s]: comparing TP=1 vs 2-process TP=2:\n", pass_name);
     bool all_ok = true;
     all_ok &= compare_logits("solo_decode", ref.decode_logits, tp2.decode_logits, max_rel_l2, min_cos, check_top1);
     all_ok &= compare_logits("picture_embeds", ref.embed_logits, tp2.embed_logits, max_rel_l2, min_cos, check_top1);
     all_ok &= compare_logits("chunked_prefill_700", ref.prefill_logits, tp2.prefill_logits,
+                             std::max(max_rel_l2, 2.5e-2f), std::min(min_cos, 0.9995), check_top1);
+    all_ok &= compare_logits("chunked_prefill_1500", ref.prefill_long_logits, tp2.prefill_long_logits,
                              std::max(max_rel_l2, 2.5e-2f), std::min(min_cos, 0.9995), check_top1);
     all_ok &= compare_logits("mtp_verify_4row", ref.verify_logits, tp2.verify_logits, max_rel_l2, min_cos, check_top1);
     all_ok &= compare_logits("partial_settle_2of4", ref.settle_partial_logits, tp2.settle_partial_logits, max_rel_l2, min_cos, check_top1);
@@ -779,6 +873,7 @@ int main(int argc, char** argv) {
     }
     if (argc == 4 && std::string(argv[1]) == "--pass") {
         const std::string mode = argv[2];
+        if (mode == "long") return run_long_pass(argv[0], argv[3]);
         if (mode == "algebraic")
             return run_parity_pass(argv[0], argv[3], "algebraic_mxfp8", 1.5e-2f, 0.9998, true, true);
         return run_parity_pass(argv[0], argv[3], "sm121_full_fastpaths", 4.5e-2f, 0.9990, true, false);
@@ -804,11 +899,14 @@ int main(int argc, char** argv) {
         }
     } cleanup{pack_path};
 
-    const auto spawn_pass = [&](const char* mode, bool algebraic_env, const char* shard_head) {
+    const auto spawn_pass = [&](const char* mode, bool algebraic_env, const char* shard_head, const std::string& pack_path,
+                                const char* zeroskip = nullptr) {
         const pid_t pid = ::fork();
         if (pid < 0) die("fork failed");
         if (pid == 0) {
             ::setenv("MISTRAL5_TP_BATCH_GRAPHS", "2", 1);
+            if (zeroskip) ::setenv("MISTRAL5_ZEROSKIP_DOWN", zeroskip, 1);
+            if (std::string(mode) == "long") ::setenv("DIST_TP2_PARITY_CONTEXT", std::to_string(kShippedShape.context).c_str(), 1);
             if (shard_head) ::setenv("MISTRAL5_TP_SHARD_HEAD", shard_head, 1);
             if (algebraic_env) {
                 ::setenv("MISTRAL5_TRUNK_Q4", "0", 1);
@@ -836,10 +934,17 @@ int main(int argc, char** argv) {
             die(std::string("parity pass '") + mode + "' (shard_head=" + (shard_head ? shard_head : "default") + ") failed");
     };
 
-    spawn_pass("algebraic", true, "0");
-    spawn_pass("algebraic", true, "1");
-    if (prop.major == 12 && prop.minor == 1) spawn_pass("sm121", false, "1");
+    spawn_pass("algebraic", true, "0", pack_path);
+    spawn_pass("algebraic", true, "1", pack_path);
+    if (prop.major == 12 && prop.minor == 1) {
+        spawn_pass("sm121", false, "1", pack_path);
+        spawn_pass("sm121", false, "1", pack_path, "0");   // experts in the pack's layout: the generic products, FP32 rows
+        const std::string long_path = build_synthetic_pack(kShippedShape);
+        const Cleanup long_cleanup{long_path};
+        spawn_pass("long", false, "1", long_path);
+    }
 
-    std::printf("mistral5_dist_tp2_parity: ALL 15/15 parity suites + MTP draft chains PASSED\n");
+    std::printf("mistral5_dist_tp2_parity: ALL 16/16 parity suites + MTP draft chains PASSED%s\n",
+                prop.major == 12 && prop.minor == 1 ? " + 10/10 shipped-shape checks" : "");
     return 0;
 }

@@ -533,6 +533,10 @@ void expert_products(const Geometry& g, const ExpertBufs& b, const unsigned long
     mx::run(dn, st);
 }
 
+bool PromptPath::experts_write_bf16(int l) const {
+    return eb_.neuron_major && !staging_ && !(m_.tier() && (m_.tier()->fmt(l).sparse_down || m_.tier()->fmt(l).down_sectors));
+}
+
 void PromptPath::quantize_latent(const float* lat, int rows, cudaStream_t st) {
     const int LT = m_.geo().n_latent;
     const bool use_nm = eb_.neuron_major && !staging_;

@@ -287,6 +287,11 @@ cudaError_t PromptPath::alloc_all() {
         out_act_ = reinterpret_cast<uint16_t*>(w_->xa) + R * g.n_embd;
     } else {
         route_act_ = act_ = out_act_ = (uint16_t*) a(input_bytes(g, R, true));
+        // A sparse attention block's entry step emits the QKV planes before the routed experts run, and those round their
+        // latent rows into route_act_. TP=2 halves the heads and the experts' width, so the shared layout above does not fit
+        // and one buffer would serve both. Keep the scan output's planes where the shared layout has them.
+        if (ok && w_->prompt && 2 * g.gdp.out_cols() <= g.n_embd && mx::act_bytes(R, width) <= half)
+            out_act_ = reinterpret_cast<uint16_t*>(w_->xa) + R * g.n_embd;
     }
     bounds1_ = (int32_t*) a(8);
     blk1_ = (int32_t*) a(8);
@@ -302,7 +307,9 @@ cudaError_t PromptPath::alloc_all() {
     up_ptrs_ = (const void**) a((size_t) g.n_moe * g.n_expert * sizeof(void*));
     dn_ptrs_ = (const void**) a((size_t) g.n_moe * g.n_expert * sizeof(void*));
     blas_ws_ = a(kBlasWorkspace);
-    const size_t max_k = (size_t) std::max<int64_t>({g.n_embd, g.n_ff, g.n_ff_exp, g.gdp.out_cols(), (int64_t) g.n_head * g.head_dim});
+    // 2 E: the MTP block's concatenated input. TP=2 halves n_ff, which hides it only while n_ff / 2 >= 2 E.
+    const size_t max_k = (size_t) std::max<int64_t>({2 * (int64_t) g.n_embd, g.n_ff, g.n_ff_exp, g.gdp.out_cols(),
+                                                     (int64_t) g.n_head * g.head_dim});
     lt_sc_ = (uint8_t*) a((size_t) ((R + 127) & ~127) * (max_k >> 5));
     if (!ok) {
         const cudaError_t status = cudaGetLastError();
