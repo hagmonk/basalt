@@ -267,6 +267,7 @@ private:
     bool cached_small_ = false;
     int rows_ = 0;                      // the open buffers' rows
     int fit_ = kMaxChunk;               // the widest buffers the card had room for in this read
+    bool peer_narrowed_ = false;        // rank 1 refused wider buffers just now: the next begin() keeps fit_
     // the buffers of the products
     int32_t *bounds1_ = nullptr, *blk1_ = nullptr;   // {0, rows} and its GEMM blocks, for plan_rows_ rows
     int plan_rows_ = 0;

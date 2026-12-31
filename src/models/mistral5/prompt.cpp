@@ -400,7 +400,8 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
     last_peer_ping_ = std::chrono::steady_clock::now();
     rows = std::max(rows, expect_);
     // the buffers' rows: the read's, in steps of kMinChunk, at most kMaxChunk
-    if (!began_) fit_ = max_chunk();   // a fresh read tries the widest buffers again
+    if (!began_ && !peer_narrowed_) fit_ = max_chunk();   // a fresh read tries the widest buffers again
+    peer_narrowed_ = false;
     const int want = std::min(fit_, (std::max(rows, 1) + kMinChunk - 1) / kMinChunk * kMinChunk);
     const int total_rows = pass_chunks > 1 ? pass_chunks * want : rows;
     if (began_ && !aged_ && rows_ >= want && (pass_chunks <= 1 || pass_cap() >= pass_chunks) &&
@@ -860,9 +861,15 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
             free_all();
             if (!restore_tier(st, err, boundary_)) return false;
             if (!had_loan && prev_rows > kMinChunk) {
+                // Every refusal must ask for less than the last one did: rank 1 answers the same width the same way.
                 fit_ = std::max(kMinChunk, prev_rows / 2);
-                return begin(st, std::min(rows, fit_), windows, err, pass_chunks);
+                peer_narrowed_ = true;
+                basalt::log::info("basalt mistral5", "prompt path: chunks of %d rows (rank 1 is short of memory for %d)", fit_,
+                                  prev_rows);
+                return begin(st, rows, windows, err, pass_chunks);
             }
+            basalt::log::warn("basalt mistral5", "rank 1 has no room for prompt buffers of %d rows, reading in decode windows",
+                              prev_rows);
             windows = true;
             room_rows_ = max_chunk();
             return true;
@@ -964,7 +971,8 @@ bool PromptPath::begin_exact(cudaStream_t st, int chunk_rows, int passes, std::s
             std::string rerr;
             (void) restore_tier(st, rerr, boundary_);
             if (oom_out) *oom_out = true;
-            err = "TP worker short of device memory for prompt buffers";
+            err = std::to_string(need >> 20) + " MiB needed beside the reserve of " + std::to_string(tier->free_floor() >> 20) +
+                  " MiB, " + std::to_string(free_b >> 20) + " MiB free";
             return false;
         }
         tier->settle(/*drain_restore=*/false);

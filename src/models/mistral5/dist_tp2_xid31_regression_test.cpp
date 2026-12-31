@@ -1,14 +1,16 @@
 // src/models/mistral5/dist_tp2_xid31_regression_test.cpp - regression suite for >131K multi-slot TP=2 VMM + NCCL CUDA
 // graph capture/replay, PromptBegin peer VRAM negotiation, folded batch_prompt MTP state sync, and sticky-CUDA fail-stop;
-// a KvBack that only rank 1 refuses, a fatal rank 1 and the pair's teardown with captured collectives alive.
+// a KvBack and prompt buffers that only rank 1 refuses, a fatal rank 1 and the pair's teardown with captured collectives alive.
 #include "basalt/core/checkpoint_transfer.hpp"
 #include "basalt/core/conversation_cache.hpp"
 #include "basalt/core/cuda_fatal.hpp"
 #include "basalt/core/device_copy.hpp"
 #include "basalt/core/expert_tier.hpp"
+#include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/loader.hpp"
 #include "basalt/core/model_format.hpp"
 #include "models/mistral5/model.hpp"
+#include "models/mistral5/prompt.hpp"
 
 #include <cuda_runtime.h>
 #include <dlfcn.h>
@@ -619,8 +621,10 @@ struct Worker {
     pid_t pid = -1;
     int ctl = -1;
 
-    /// 'R': rank 1's free floor rises past the card, so every growth there is refused as in a full card. 'N': back to
-    /// the floor it started with. Answered once it holds.
+    /// 'R': rank 1's free floor rises past the card, so every growth there is refused as in a full card. 'F': the same as if
+    /// rank 1 had started so, which prompt buffers need (a floor raised later is a loan to another program). 'H': as 'F', with
+    /// room for prompt buffers of half the widest chunk, not of the widest. 'N': back to the floor it started with.
+    /// Answered once it holds.
     void ask(char what) const {
         char got = 0;
         if (::write(ctl, &what, 1) != 1 || ::read(ctl, &got, 1) != 1 || got != what) die("rank 1's control thread is gone");
@@ -668,6 +672,21 @@ Worker spawn_worker(char* self, const std::string& master, const std::string& pa
     ::close(sv[1]);
     w.ctl = sv[0];
     return w;
+}
+
+/// The floor that leaves rank 1 room for prompt buffers of half the widest chunk and not for the widest. Both ranks of
+/// this test share one card and rank 0 opens its own buffers of the same width first, so the limit sits midway between
+/// two pairs of buffers of each width. The free memory is what the engine itself counts, not the driver's figure.
+uint64_t half_width_floor(const m5::Geometry& g, int64_t context) {
+    const int wide = m5::PromptPath::max_chunk();
+    const uint64_t room = m5::PromptPath::buffer_bytes(g, context, wide) + m5::PromptPath::buffer_bytes(g, context, wide / 2) +
+                          m5::PromptPath::kMargin;
+    size_t free_b = 0, total_b = 0;
+    if (basalt::core::gpu_mem_info(&free_b, &total_b) != cudaSuccess) die("half_width_floor: cannot query the free memory");
+    if (free_b <= room) die("half_width_floor: the card is too full for this test");
+    std::printf("  rank 1: %zu MiB free, %llu MiB of it left for prompt buffers\n", free_b >> 20, (unsigned long long) (room >> 20));
+    std::fflush(stdout);
+    return free_b - room;
 }
 
 /// Two running slots' windows side by side, as the server's batch rounds run them.
@@ -753,6 +772,61 @@ void run_kv_refusal(LoadedHarness& h, const Worker& w) {
         int64_t at[2] = {pos[0], grown_pos};
         decode_pair(h, toks, both, at, 4, "decode after the refusal");
     }
+}
+
+/// Regression: rank 1 refuses the prompt buffers of a read of several chunks beside other slots. Rank 0 asked for the
+/// same width again without end, so the read never moved and the pair was stopped 60 s later. It must ask for less each
+/// time: narrower buffers where rank 1 has room for those, decode windows where it has room for none.
+void run_prompt_refusal(LoadedHarness& h, const Worker& w) {
+    const int wide = m5::PromptPath::max_chunk();
+    const int longest = 2 * wide + 1000;
+    std::vector<int32_t> toks((size_t) longest + 64);
+    for (size_t i = 0; i < toks.size(); ++i) toks[i] = (int32_t) ((i * 29 + 5) % kVocab);
+    const int run[2] = {0, 1};
+    int64_t pos[2] = {3000, 5000};
+    for (int i = 0; i < 2; ++i) fast_jump_slot(h.sessions[(size_t) run[i]].get(), toks, pos[i], "prompt_refusal runner");
+    // Both ranks give their kept buffers back, as growing the KV does: the next window tells rank 1.
+    const auto give_back = [&](const char* who) {
+        h.model.prompt().release_cached();
+        fast_jump_slot(h.sessions[(size_t) run[0]].get(), toks, pos[0] = 3000, who);
+    };
+    const auto read = [&](const char* who, char ask, int rows, int want_rows) {
+        auto* s = h.sessions[4].get();
+        s->kv_trim(0);
+        give_back(who);
+        // the cells first: the floor below is about the prompt's buffers, not the conversation's growth
+        if (auto r = s->kv_back(rows + 64); !r.ok()) die(std::string(who) + ": kv_back: " + r.message);
+        if (ask != 'N') w.ask(ask);
+        const auto t0 = std::chrono::steady_clock::now();
+        ::alarm(90);   // a read that asks for the same buffers again never returns
+        basalt::model::PrefillRequest pr{};
+        pr.tokens = toks.data();
+        pr.n_tokens = rows;
+        pr.pos = 0;
+        if (auto r = s->prefill_chunk(pr); !r.ok()) die(std::string(who) + ": " + r.message);
+        ::alarm(0);
+        const int got = h.model.prompt().chunk_rows();
+        std::printf("  prompt refusal (%s): %d rows in %.2f s, buffers of %d rows\n", who, rows, seconds_since(t0), got);
+        std::fflush(stdout);
+        if (want_rows > 0 && got != want_rows)
+            die(std::string(who) + ": buffers of " + std::to_string(got) + " rows, " + std::to_string(want_rows) + " expected");
+        if (ask != 'N') w.ask('N');
+        int32_t pick = -1;
+        basalt::model::DecodeRequest dr{};
+        dr.tokens = &toks[(size_t) rows];
+        dr.n_tokens = 1;
+        dr.pos = rows;
+        dr.next_token = &pick;
+        if (auto r = s->decode_window(dr); !r.ok()) die(std::string(who) + ": decode after the read: " + r.message);
+        if (pick < 0 || pick >= kVocab) die(std::string(who) + ": no token after the read");
+        decode_pair(h, toks, run, pos, 2, "decode beside the refused read");
+    };
+    read("room for all", 'N', longest, wide);
+    read("room for half", 'H', longest, wide / 2);
+    read("room again", 'N', longest, wide);
+    read("room for none", 'F', 6000, 0);   // decode windows are slow: a short read of the same way in
+    read("room after none", 'N', longest, wide);
+    give_back("prompt_refusal end");
 }
 
 /// Regression: a captured draft_batch chain writes the MTP caches of the slots it was captured with. Another pair of
@@ -854,10 +928,12 @@ int main(int argc, char** argv) {
         configure_loopback_nccl("xid31_reg_rank1");
         auto hw = load_harness(argv[3], argv[4]);
         // Rank 0 asks only between ops, while the loop below waits on its control socket.
-        std::thread([tier = hw->model.tier(), ctl = std::atoi(argv[5])] {
+        std::thread([tier = hw->model.tier(), geo = hw->model.geo(), context = hw->model.context(), ctl = std::atoi(argv[5])] {
+            const uint64_t started = tier->free_floor();
             char what = 0;
             while (::read(ctl, &what, 1) == 1) {
-                tier->set_free_floor(what == 'R' ? (int64_t) 1 << 30 : -1);
+                if (what == 'R') tier->set_free_floor((int64_t) 1 << 30);
+                else tier->set_start_floor(what == 'F' ? 1ull << 50 : what == 'H' ? half_width_floor(geo, context) : started);
                 if (::write(ctl, &what, 1) != 1) return;
             }
         }).detach();
@@ -922,6 +998,8 @@ int main(int argc, char** argv) {
     auto h0 = load_harness(pack_path, dv_path);
     run_kv_refusal(*h0, w);
     for (auto& s : h0->sessions) s->kv_trim(0);
+    run_prompt_refusal(*h0, w);
+    for (auto& s : h0->sessions) s->kv_trim(0);
     run_draft_slot_sets(*h0);
     run_regression(*h0);
     // The end of a pair whose windows captured collectives: ncclCommDestroy waits for every graph that uses its communicator,
@@ -935,7 +1013,7 @@ int main(int argc, char** argv) {
     std::printf("  teardown with captured collectives: rank 0 %.2f s, rank 1 %.2f s\n", own, seconds_since(t0));
     ::unlink(pack_path.c_str());
     ::unlink(dv_path.c_str());
-    std::printf("mistral5_dist_tp2_xid31_regression: PASSED (fail-stop + rank 1 KV refusal + fatal rank 1 + draft slot sets + teardown + >157K VMM/NCCL-graph/MTP-sync/CopyCells)\n");
+    std::printf("mistral5_dist_tp2_xid31_regression: PASSED (fail-stop + rank 1 KV refusal + rank 1 prompt buffer refusal + fatal rank 1 + draft slot sets + teardown + >157K VMM/NCCL-graph/MTP-sync/CopyCells)\n");
     std::fflush(stdout);
     std::_Exit(0);
 }

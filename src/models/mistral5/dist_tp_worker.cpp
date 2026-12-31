@@ -1163,6 +1163,9 @@ int Mistral5Model::run_tensor_worker(std::vector<std::unique_ptr<model::ModelSes
                 if (!ok && !worker_oom)
                     basalt::log::error("basalt mistral5", "TP worker prompt_begin(%u x %lld) failed: %s",
                                        (unsigned) h.aux, (long long) h.pos, err.c_str());
+                if (worker_oom)
+                    basalt::log::warn("basalt mistral5", "TP worker prompt_begin(%u x %lld) refused, serving on: %s", (unsigned) h.aux,
+                                      (long long) h.pos, err.c_str());
                 if (!tp_.send_raw(&ack, 1, err)) return worker_fail("tp_worker PromptBegin send");
                 if (!ok && !worker_oom) return worker_fail("tp_worker PromptBegin");
                 break;
