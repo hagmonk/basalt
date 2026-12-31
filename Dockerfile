@@ -38,6 +38,7 @@ FROM nvcr.io/nvidia/cuda:${CUDA_TAG}-devel-ubuntu24.04 AS builder
 # Models built into the image (cmake -DBASALT_MODELS): "all" skips deprecated models; a semicolon list of
 # architecture ids from BASALT_BUILTIN_MODELS (see cmake/models.cmake) builds only those, for hosts that serve a subset.
 ARG BASALT_MODELS=all
+ARG BUILD_JOBS=
 
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
@@ -54,7 +55,7 @@ COPY . /opt/basalt/
 RUN chmod -R a+rX,go-w serve tools data docs pyproject.toml uv.lock LICENSE THIRD_PARTY_LICENSES \
     && cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DBASALT_MODELS="${BASALT_MODELS}" \
     && UV_PYTHON=/usr/bin/python3 UV_PYTHON_PREFERENCE=only-system UV_PYTHON_DOWNLOADS=never \
-       cmake --build build -j"$(nproc)" \
+       cmake --build build -j"${BUILD_JOBS:-$(nproc)}" \
     && rm -rf docs/img docs/community docs/assets
 
 # ----------------------------------------------------------------- final stage
