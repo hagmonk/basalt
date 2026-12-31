@@ -111,6 +111,17 @@ struct Drafts {
 /// of every row, the pinned staging of the rows' tokens and positions, the graphs by composition.
 class Session;
 
+struct TpKeyHash {
+    size_t operator()(const std::vector<uint64_t>& k) const noexcept {
+        uint64_t h = 14695981039346656037ull;
+        for (uint64_t v : k) {
+            h ^= v;
+            h *= 1099511628211ull;
+        }
+        return (size_t) h;
+    }
+};
+
 struct BatchScratch {
     Work solo;
     Drafts draft;                 // its scratch only: each session keeps its io, its picks' log probabilities and its graphs
@@ -126,8 +137,11 @@ struct BatchScratch {
         float *hin = nullptr, *cat = nullptr, *x = nullptr, *res = nullptr, *lp = nullptr, *lp_scr = nullptr;
         float* lp_h = nullptr;
         void* screen = nullptr;
-        std::list<uint64_t> graph_lru;
-        std::unordered_map<uint64_t, std::pair<core::CapturedGraph, std::list<uint64_t>::iterator>> graphs;
+        // by draft_batch_key: a captured chain writes the caches of the slots it was captured with
+        using Key = std::vector<uint64_t>;
+        std::list<Key> graph_lru;
+        std::unordered_map<Key, std::pair<core::CapturedGraph, std::list<Key>::iterator>, TpKeyHash> graphs;
+        std::unordered_set<Key, TpKeyHash> seen;   // compositions run once without a capture
     } dr;
     /// The MTP caches' rows of the slots a draft_batch settles, gathered into one call: each slot's rows (their states
     /// copied into dr.cat in order, their tokens and positions here) wait for history_flush.
@@ -157,16 +171,6 @@ struct BatchScratch {
     uint64_t stage_n = 0;
     std::vector<void*> bufs;
     model::BatchShared shared;
-    struct TpKeyHash {
-        size_t operator()(const std::vector<uint64_t>& k) const noexcept {
-            uint64_t h = 14695981039346656037ull;
-            for (uint64_t v : k) {
-                h ^= v;
-                h *= 1099511628211ull;
-            }
-            return (size_t) h;
-        }
-    };
     std::unordered_map<uint64_t, core::CapturedGraph> tp_graphs;
     std::list<std::vector<uint64_t>> tp_graph_lru;
     std::unordered_map<std::vector<uint64_t>, std::pair<uint64_t, std::list<std::vector<uint64_t>>::iterator>, TpKeyHash> tp_graph_ids;
@@ -399,6 +403,9 @@ private:
     };
     const SdsaCache& seg_cache(const Seg& sg, int state) const;
     void stage_row_kv(int slot, bool mtp);
+    /// The graph key of a draft_batch over segs_: the chain's length, then every row's slot and key bound in order. The
+    /// chain's launches hold those slots' cache addresses, so a graph may only replay for the same slots.
+    std::vector<uint64_t> draft_batch_key(int most) const;
     static model::Result stale() {
         return {model::Status::Error, "mistral5: a failed read left the conversation's state unknown: start it over"};
     }

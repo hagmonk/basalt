@@ -220,6 +220,12 @@ void Session::draft_rows(int rows, int n, int64_t keys) {
     }
 }
 
+std::vector<uint64_t> Session::draft_batch_key(int most) const {
+    std::vector<uint64_t> key{(uint64_t) most};
+    for (const Seg& sg : segs_) key.push_back(((uint64_t) sg.s->slot_id() << 40) | (uint64_t) sg.keys);
+    return key;
+}
+
 model::Result Session::draft_batch(model::ModelSession* const* peers, const int32_t* anchors, const int64_t* pos, const int* n,
                                    int count) {
     if (count <= 1 || !m_.mtp() || m_.batch_rows() < count) return model::ModelSession::draft_batch(peers, anchors, pos, n, count);
@@ -341,12 +347,16 @@ model::Result Session::draft_batch(model::ModelSession* const* peers, const int3
         }
         return (size_t) 64;
     }();
-    const uint64_t dkey = ((uint64_t) most_keys << 16) | ((uint64_t) most << 8) | (uint64_t) rows;
+    const std::vector<uint64_t> dkey = draft_batch_key(most);
     TpGraphMode gmode = TpGraphMode::Direct;
     if (m_.tp_active() && draft_batch_graph_on && max_dr_graphs > 0 && m_.tp_graph_ok() && m_.experts()->all_on_card() && !adapted_) {
         const auto it = b.dr.graphs.find(dkey);
         if (it != b.dr.graphs.end()) gmode = TpGraphMode::Replay;
-        else gmode = TpGraphMode::CaptureAndLaunch;
+        else if (b.dr.seen.count(dkey) != 0) gmode = TpGraphMode::CaptureAndLaunch;
+        else {   // slots come and go: a composition is captured once it comes back
+            if (b.dr.seen.size() >= 1024) b.dr.seen.clear();
+            b.dr.seen.insert(dkey);
+        }
     }
     if (m_.tp_leader()) {
         std::vector<TpDraftBatchItem> items((size_t) rows);
@@ -373,7 +383,7 @@ model::Result Session::draft_batch(model::ModelSession* const* peers, const int3
             if (!it->second.first.launch(stream_, err)) return fail(err);
         } else if (gmode == TpGraphMode::CaptureAndLaunch) {
             if (max_dr_graphs > 0 && b.dr.graphs.size() >= max_dr_graphs && !b.dr.graph_lru.empty()) {
-                const uint64_t victim = b.dr.graph_lru.back();
+                const std::vector<uint64_t> victim = b.dr.graph_lru.back();
                 b.dr.graph_lru.pop_back();
                 b.dr.graphs.erase(victim);
             }

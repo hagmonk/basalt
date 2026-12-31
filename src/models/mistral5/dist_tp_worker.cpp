@@ -440,7 +440,7 @@ bool Session::tp_draft_batch(Session* const* all_sessions, int total_slots, int 
         segs_.clear();
         return false;
     }
-    const uint64_t dkey = ((uint64_t) most_keys << 16) | ((uint64_t) most << 8) | (uint64_t) count;
+    const std::vector<uint64_t> dkey = draft_batch_key(most);
     bool ok = true;
     try {
         const bk::PdlScope pdl(true, true);
@@ -448,7 +448,7 @@ bool Session::tp_draft_batch(Session* const* all_sessions, int total_slots, int 
         if (gmode == TpGraphMode::Replay) {
             const auto it = b.dr.graphs.find(dkey);
             if (it == b.dr.graphs.end()) {
-                err = "TP worker missing captured draft_batch graph for key " + std::to_string(dkey);
+                err = "TP worker missing the captured draft_batch graph of " + std::to_string(count) + " slots";
                 ok = false;
             } else {
                 b.dr.graph_lru.splice(b.dr.graph_lru.begin(), b.dr.graph_lru, it->second.second);
@@ -458,7 +458,7 @@ bool Session::tp_draft_batch(Session* const* all_sessions, int total_slots, int 
             draft_rows(count, most, most_keys);
         } else {
             if (max_dr_graphs > 0 && b.dr.graphs.size() >= max_dr_graphs && !b.dr.graph_lru.empty()) {
-                const uint64_t victim = b.dr.graph_lru.back();
+                const std::vector<uint64_t> victim = b.dr.graph_lru.back();
                 b.dr.graph_lru.pop_back();
                 b.dr.graphs.erase(victim);
             }

@@ -755,6 +755,34 @@ void run_kv_refusal(LoadedHarness& h, const Worker& w) {
     }
 }
 
+/// Regression: a captured draft_batch chain writes the MTP caches of the slots it was captured with. Another pair of
+/// slots at the same key bounds must not replay it: the first pair's cells are gone by then.
+void run_draft_slot_sets(LoadedHarness& h) {
+    std::vector<int32_t> toks(20000);
+    for (size_t i = 0; i < toks.size(); ++i) toks[i] = (int32_t) ((i * 41 + 7) % kVocab);
+    const int sets[2][2] = {{0, 1}, {3, 5}};
+    for (const auto& ids : sets) {
+        int64_t pos[2] = {9000, 12000};
+        basalt::model::ModelSession* peers[2] = {h.sessions[(size_t) ids[0]].get(), h.sessions[(size_t) ids[1]].get()};
+        for (int i = 0; i < 2; ++i) fast_jump_slot(peers[i], toks, pos[i], "draft slot sets");
+        decode_pair(h, toks, ids, pos, 1, "draft slot sets decode");
+        for (int round = 0; round < 4; ++round) {
+            const int32_t anchors[2] = {toks[(size_t) pos[0]], toks[(size_t) pos[1]]};
+            const int n[2] = {3, 3};
+            if (auto r = peers[0]->draft_batch(peers, anchors, pos, n, 2); !r.ok()) die("draft slot sets: " + r.message);
+            for (basalt::model::ModelSession* p : peers) {
+                int32_t got[3] = {};
+                float conf[3] = {};
+                int k = 0;
+                if (auto r = p->draft_end(got, conf, 3, k, {}); !r.ok()) die("draft slot sets end: " + r.message);
+                if (k != 3) die("draft slot sets: " + std::to_string(k) + " drafts of 3");
+            }
+            decode_pair(h, toks, ids, pos, 1, "draft slot sets decode");
+        }
+        for (basalt::model::ModelSession* p : peers) p->kv_trim(0);
+    }
+}
+
 void configure_loopback_nccl(const char* hostid) {
     ::setenv("BASALT_TP_BACKEND", "nccl", 1);
     ::setenv("NCCL_HOSTID", hostid, 1);
@@ -894,6 +922,7 @@ int main(int argc, char** argv) {
     auto h0 = load_harness(pack_path, dv_path);
     run_kv_refusal(*h0, w);
     for (auto& s : h0->sessions) s->kv_trim(0);
+    run_draft_slot_sets(*h0);
     run_regression(*h0);
     // The end of a pair whose windows captured collectives: ncclCommDestroy waits for every graph that uses its communicator,
     // so a teardown that closes the link first never returns (the 300 s commDestroySync wedge).
@@ -906,7 +935,7 @@ int main(int argc, char** argv) {
     std::printf("  teardown with captured collectives: rank 0 %.2f s, rank 1 %.2f s\n", own, seconds_since(t0));
     ::unlink(pack_path.c_str());
     ::unlink(dv_path.c_str());
-    std::printf("mistral5_dist_tp2_xid31_regression: PASSED (fail-stop + rank 1 KV refusal + fatal rank 1 + teardown + >157K VMM/NCCL-graph/MTP-sync/CopyCells)\n");
+    std::printf("mistral5_dist_tp2_xid31_regression: PASSED (fail-stop + rank 1 KV refusal + fatal rank 1 + draft slot sets + teardown + >157K VMM/NCCL-graph/MTP-sync/CopyCells)\n");
     std::fflush(stdout);
     std::_Exit(0);
 }

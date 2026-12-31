@@ -1311,7 +1311,7 @@ model::Result Mistral5Model::attach(const model::LoadRequest& req, std::vector<s
         size_t free_b = 0, total_b = 0;
         const bool have_mem = basalt::core::gpu_mem_info(&free_b, &total_b) == cudaSuccess;
         if (!have_mem) (void) cudaGetLastError();
-        uint64_t target_kv_budget = kv_min_budget_;
+        uint64_t target_kv_budget = kv_min_budget_, kept = 0;
         if (have_mem) {
             // Unified memory: what rank 1 mirrors in host memory (parked cells, running states) and what the captured
             // windows take come out of the same free bytes as the KV cells.
@@ -1330,6 +1330,7 @@ model::Result Mistral5Model::attach(const model::LoadRequest& req, std::vector<s
             const uint64_t floor = std::max<uint64_t>((uint64_t) reserve_mib_ * kMiB, tp_cfg_.active() && tier_ ? tier_->free_floor() : 0ull);
             const uint64_t keep = floor + prompt_reserve_bytes_ + kModuleRoom + tp_cushion;
             const uint64_t room = free_b > keep ? free_b - keep : 0;
+            kept = keep;
             const uint64_t per_pos = cell_bytes(g, kv_, mtp_);
             const uint64_t per_slot_state = slot_bytes(g, mtp_, verify_rows_);
             const uint64_t full_cap = (uint64_t) slots_ * (per_pos * (uint64_t) ctx_ + (40ull << 20) + per_slot_state);
@@ -1415,10 +1416,10 @@ model::Result Mistral5Model::attach(const model::LoadRequest& req, std::vector<s
             }
             const uint64_t cell_room = budget > (uint64_t) slots_ * per_slot_state ? budget - (uint64_t) slots_ * per_slot_state : 0;
             basalt::log::info("basalt mistral5",
-                              "KV pool: %.2f GiB (cap %.2f GiB for %d x %lld ctx, ~%lld total positions at %.1f KiB/pos; %.2f GiB free)",
+                              "KV pool: %.2f GiB (cap %.2f GiB for %d x %lld ctx, ~%lld total positions at %.1f KiB/pos; %.2f GiB free, %.2f GiB kept)",
                               (double) budget / (double) kGiB, (double) full_cap / (double) kGiB, slots_, (long long) ctx_,
                               (long long) (per_pos ? cell_room / per_pos : 0), (double) per_pos / 1024.0,
-                              (double) free_b / (double) kGiB);
+                              (double) free_b / (double) kGiB, (double) kept / (double) kGiB);
         }
     }
     if (!prompt_->start_routed(err)) return {model::Status::Error, "mistral5: " + err};
