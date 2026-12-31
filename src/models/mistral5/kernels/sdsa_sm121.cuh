@@ -7,6 +7,9 @@ namespace {
 
 constexpr int kSm121ScoreRows = 32;
 constexpr int kSm121ScoreKeys = 128;
+// Bound E4M3 reciprocals away from FLT_MAX overflow on subnormal tiles far below the running
+// softmax max so 0 * inv cannot produce NaN (matching kTcMinAmax in sdsa_attend_tc.cuh).
+constexpr float kSm121MinAmax = 0x1p-119f;
 
 __device__ __forceinline__ size_t sdsa_sf_idx_128x4(int r, int kb, int k_blocks) {
     const int kt = (k_blocks + 3) >> 2;
@@ -171,9 +174,6 @@ attend_rows_fp8_e4m3_mxfp8_kernel(const float* __restrict__ q, int64_t ld_q, con
         am0 = fmaxf(am0, __shfl_xor_sync(0xffffffffu, am0, 2));
         am1 = fmaxf(am1, __shfl_xor_sync(0xffffffffu, am1, 1));
         am1 = fmaxf(am1, __shfl_xor_sync(0xffffffffu, am1, 2));
-        // Bound the reciprocal away from FLT_MAX overflow on subnormal tiles far below the running
-        // softmax max so 0 * inv cannot produce NaN (matching kTcMinAmax in sdsa_attend_tc.cuh).
-        constexpr float kSm121MinAmax = 0x1p-119f;
         qs0 = am0 * (scale / 448.f);
         qs1 = am1 * (scale / 448.f);
         const float iq0 = am0 >= kSm121MinAmax ? (448.f / am0) : 0.f;
