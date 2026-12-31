@@ -85,7 +85,7 @@ struct PackBuilder {
         record(name, 30, {cols, rows}, off, bytes);
     }
 
-    void add_mx8(const std::string& name, int64_t rows, int64_t K, int exp_lo = 117, int exp_hi = 120) {
+    void add_mx8(const std::string& name, int64_t rows, int64_t K, int exp_lo = 112, int exp_hi = 115) {
         const uint64_t bytes = (uint64_t) rows * (uint64_t) (K / 128) * 132;
         const uint64_t off = reserve(bytes);
         std::uniform_int_distribution<int> exp_dist(exp_lo, exp_hi);
