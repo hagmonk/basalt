@@ -2,6 +2,7 @@
 // leader) and rank 1 (headless tensor-parallel worker).
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 
 namespace basalt::models::mistral5 {
@@ -32,6 +33,17 @@ enum class TpOp : uint8_t {
     CopyCells = 22,
     PromptBegin = 23,
 };
+
+/// Rank 1's one-byte answer to an op that can run out of room (KvBack, PromptBegin). A refusal leaves both ranks serving:
+/// only the request that asked for the room is turned away. Anything else than Ok or Refused ends the pair.
+enum TpAck : uint8_t {
+    kTpAckFailed = 0,
+    kTpAckOk = 1,
+    kTpAckRefused = 2,
+};
+
+/// The longest reason rank 1 sends after a KvBack answer that is not kTpAckOk (a uint16_t length, then the text).
+inline constexpr size_t kTpReasonMax = 1024;
 
 enum class TpGraphMode : uint8_t {
     Direct = 0,

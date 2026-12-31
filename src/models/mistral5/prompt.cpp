@@ -378,7 +378,7 @@ void PromptPath::release_cached() {
 }
 
 bool PromptPath::tp_sync_prompt_begin(int chunk_rows, int passes, uint8_t& ack_out, std::string& err) {
-    ack_out = 1u;
+    ack_out = kTpAckOk;
     if (!m_.tp_leader()) return true;
     TpHeader h{};
     h.op = (uint8_t) TpOp::PromptBegin;
@@ -398,10 +398,10 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
     const int total_rows = pass_chunks > 1 ? pass_chunks * want : rows;
     if (began_ && !aged_ && rows_ >= want && (pass_chunks <= 1 || pass_cap() >= pass_chunks) &&
         tier_epoch_ == m_.tier()->backing_epoch() && take_open(st, total_rows)) {
-        uint8_t ack = 1u;
+        uint8_t ack = kTpAckOk;
         if (!tp_sync_prompt_begin(rows_, pass_cap(), ack, err)) return false;
-        if (ack == 1u) return true;
-        if (ack == 0u) {
+        if (ack == kTpAckOk) return true;
+        if (ack == kTpAckFailed) {
             if (err.empty()) err = "TP worker prompt_begin failed";
             return false;
         }
@@ -409,14 +409,14 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
     if (!began_ && cached_small_) {
         if (!aged_ && rows_ >= want && (pass_chunks <= 1 || pass_cap() >= pass_chunks) &&
             tier_epoch_ == m_.tier()->backing_epoch()) {
-            uint8_t ack = 1u;
+            uint8_t ack = kTpAckOk;
             if (!tp_sync_prompt_begin(rows_, pass_cap(), ack, err)) return false;
-            if (ack == 1u) {
+            if (ack == kTpAckOk) {
                 cached_small_ = false;
                 began_ = true;
                 return true;
             }
-            if (ack == 0u) {
+            if (ack == kTpAckFailed) {
                 if (err.empty()) err = "TP worker prompt_begin failed";
                 return false;
             }
@@ -831,21 +831,21 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
     // what a pass held for want of room, until a pass holds as many chunks again as were asked for
     room_rows_ = room_after(room_rows_, pass_cap() * rows_, asked_ * rows_, kMaxChunk, pass_limit() * kMaxChunk);
     if (m_.tp_leader()) {
-        uint8_t ack = 1u;
+        uint8_t ack = kTpAckOk;
         if (!tp_sync_prompt_begin(rows_, pass_cap(), ack, err)) {
             began_ = false;
             tier_epoch_ = 0;
             free_all();
             return false;
         }
-        if (ack == 0u) {
+        if (ack == kTpAckFailed) {
             began_ = false;
             tier_epoch_ = 0;
             free_all();
             if (err.empty()) err = "TP worker prompt_begin failed";
             return false;
         }
-        if (ack == 2u) {
+        if (ack == kTpAckRefused) {
             const int prev_rows = rows_;
             const bool had_loan = bufs_.base != nullptr;
             began_ = false;

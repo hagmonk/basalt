@@ -22,6 +22,7 @@
 #include <netinet/tcp.h>
 #include <poll.h>
 #include <sys/socket.h>
+#include <sys/time.h>
 #include <unistd.h>
 #endif
 
@@ -522,6 +523,18 @@ bool TensorComm::recv_raw(void* data, size_t bytes, std::string& err) {
         return false;
     }
     return read_all_fd(impl_->sock_fd, data, bytes, err);
+#endif
+}
+
+void TensorComm::set_recv_timeout(std::chrono::milliseconds t) {
+#if defined(_WIN32)
+    (void) t;
+#else
+    if (impl_->sock_fd < 0) return;
+    timeval tv{};
+    tv.tv_sec = (decltype(tv.tv_sec)) (t.count() / 1000);
+    tv.tv_usec = (decltype(tv.tv_usec)) (t.count() % 1000 * 1000);
+    (void) setsockopt(impl_->sock_fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
 #endif
 }
 

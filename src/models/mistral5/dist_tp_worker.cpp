@@ -15,6 +15,7 @@
 #include "models/mistral5/residency.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <cstdlib>
 #include <cstring>
 #include <list>
@@ -130,10 +131,11 @@ private:
 
 }  // namespace
 
-bool Session::tp_kv_back(int64_t positions, std::string& err) {
-    bool refused = false;
-    return ensure(positions, refused, err);
+uint64_t tp_worker_cache_bytes(uint64_t running_state_bytes) {
+    return (uint64_t) WorkerCellLru().max_bytes() + (uint64_t) WorkerCheckpointLru::kMaxEntries * running_state_bytes;
 }
+
+bool Session::tp_kv_back(int64_t positions, bool& refused, std::string& err) { return ensure(positions, refused, err); }
 
 void Session::tp_kv_trim(int64_t positions) { kv_trim(positions); }
 
@@ -818,11 +820,18 @@ int Mistral5Model::run_tensor_worker(std::vector<std::unique_ptr<model::ModelSes
         core::abort_if_sticky_cuda(where);
         return 1;
     };
+    uint64_t kv_refusals = 0;
+    std::chrono::steady_clock::time_point kv_refusal_next_line{};
     bool clean_quit = false;
     struct StickyWorkerGuard {
         bool& clean;
         ~StickyWorkerGuard() {
-            if (!clean) core::abort_if_sticky_cuda("tp_worker error exit");
+            if (clean) return;
+            core::abort_if_sticky_cuda("tp_worker error exit");
+            // Rank 0 may be gone or inside a collective, so no teardown here can count on it: the supervisor restarts the
+            // pair once this process is gone.
+            basalt::log::error("basalt mistral5", "TP worker failed: ending without the CUDA/NCCL teardown");
+            core::end_engine(1);
         }
     } sticky_guard{clean_quit};
 
@@ -857,10 +866,26 @@ int Mistral5Model::run_tensor_worker(std::vector<std::unique_ptr<model::ModelSes
 
         switch (op) {
             case TpOp::KvBack: {
-                const bool ok = s.tp_kv_back(h.pos, err);
-                if (!ok) basalt::log::warn("basalt mistral5", "TP worker kv_back(%lld) failed: %s", (long long) h.pos, err.c_str());
-                const uint8_t ack = ok ? 1 : 0;
-                if (!tp_.send_raw(&ack, 1, err)) return 1;
+                bool refused = false;
+                const bool ok = s.tp_kv_back(h.pos, refused, err);
+                const uint8_t ack = ok ? kTpAckOk : (refused ? kTpAckRefused : kTpAckFailed);
+                const std::string why = err;
+                if (!tp_.send_raw(&ack, 1, err)) return worker_fail("tp_worker KvBack send");
+                if (ok) break;
+                const uint16_t n = (uint16_t) std::min(why.size(), kTpReasonMax);
+                if (!tp_.send_raw(&n, sizeof(n), err) || (n > 0 && !tp_.send_raw(why.data(), n, err)))
+                    return worker_fail("tp_worker KvBack reason send");
+                if (!refused) {
+                    basalt::log::error("basalt mistral5", "TP worker kv_back(%lld) failed: %s", (long long) h.pos, why.c_str());
+                    return worker_fail("tp_worker KvBack");
+                }
+                // a swapped slot asks again every round while it waits: one line a second says so
+                ++kv_refusals;
+                if (const auto now = std::chrono::steady_clock::now(); now >= kv_refusal_next_line) {
+                    kv_refusal_next_line = now + std::chrono::seconds(1);
+                    basalt::log::warn("basalt mistral5", "TP worker kv_back(%lld) refused (%llu since the start), serving on: %s (%s)",
+                                      (long long) h.pos, (unsigned long long) kv_refusals, why.c_str(), s.kv_pool_line().c_str());
+                }
                 break;
             }
             case TpOp::KvTrim:
@@ -1134,7 +1159,7 @@ int Mistral5Model::run_tensor_worker(std::vector<std::unique_ptr<model::ModelSes
             case TpOp::PromptBegin: {
                 bool worker_oom = false;
                 const bool ok = prompt_ && prompt_->begin_exact(stream_[0], (int) h.aux, (int) h.pos, err, &worker_oom);
-                const uint8_t ack = ok ? 1u : (worker_oom ? 2u : 0u);
+                const uint8_t ack = ok ? kTpAckOk : (worker_oom ? kTpAckRefused : kTpAckFailed);
                 if (!ok && !worker_oom)
                     basalt::log::error("basalt mistral5", "TP worker prompt_begin(%u x %lld) failed: %s",
                                        (unsigned) h.aux, (long long) h.pos, err.c_str());

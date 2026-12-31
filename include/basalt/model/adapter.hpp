@@ -688,6 +688,8 @@ public:
     virtual std::string gpu_report(int card) const;
     /// True when this process is a headless distributed tensor-parallel worker rank (`BASALT_TP_RANK > 0`).
     virtual bool is_tensor_worker() const { return false; }
+    /// True when this process is rank 0 of a distributed tensor-parallel run (`BASALT_TP_SIZE > 1`, `BASALT_TP_RANK=0`).
+    virtual bool is_tensor_leader() const { return false; }
     /// Enters the headless distributed tensor-parallel lockstep worker loop until the rank-0 leader exits.
     virtual int run_tensor_worker(std::vector<std::unique_ptr<ModelSession>>& sessions) {
         (void) sessions;

@@ -32,6 +32,7 @@ bool Session::ensure(int64_t positions, bool& refused, std::string& err) {
     if (m_.tp2()) return ensure_tp2(positions, refused, err);
     refused = false;
     if (positions <= backed_) return true;
+    const int64_t prev_backed = backed_;
     if (positions > m_.context()) {
         err = "position " + std::to_string(positions - 1) + " is past the context of " + std::to_string(m_.context());
         return false;
@@ -140,14 +141,46 @@ bool Session::ensure(int64_t positions, bool& refused, std::string& err) {
     backed_ = positions;
     idle_guard.armed = false;
     if (st.needs_restore() && !prompt_->restore_tier(stream_, err)) return false;
-    if (m_.tp_leader()) {
-        TpHeader h{};
-        h.op = (uint8_t) TpOp::KvBack;
-        h.slot = (uint16_t) slot_id_;
-        h.pos = positions;
-        if (!m_.tp_send(h, nullptr, 0, true, &err)) return false;
+    if (m_.tp_leader() && !tp_peer_kv_back(positions, refused, err)) {
+        if (!refused) return false;
+        // Rank 1 backs what it did before: give this rank's new cells back too, so both ranks hold the same positions and
+        // the pool counts only what the pair can use.
+        if (cudaStreamSynchronize(stream_) != cudaSuccess) {
+            refused = false;
+            err = "the session stream failed after rank 1 refused KV growth: " + err;
+            return false;
+        }
+        const uint64_t had = pk_.backing();
+        pk_.trim(prev_backed, pool);
+        backed_ = prev_backed;
+        if (pk_.backing() < had && m_.experts()) m_.experts()->rearm_copies();
+        return false;
     }
     return true;
+}
+
+bool Session::tp_peer_kv_back(int64_t positions, bool& refused, std::string& err) {
+    refused = false;
+    TpHeader h{};
+    h.op = (uint8_t) TpOp::KvBack;
+    h.slot = (uint16_t) slot_id_;
+    h.pos = positions;
+    core::TensorComm& comm = m_.tp_comm();
+    uint8_t ack = kTpAckFailed;
+    if (!comm.send_raw(&h, sizeof(h), err) || !comm.recv_raw(&ack, 1, err)) return false;
+    if (ack == kTpAckOk) return true;
+    uint16_t n = 0;
+    if (!comm.recv_raw(&n, sizeof(n), err)) return false;
+    if (n > kTpReasonMax) {
+        err = "TP rank 1 answered KV growth out of step";
+        return false;
+    }
+    std::string why((size_t) n, '\0');
+    if (n > 0 && !comm.recv_raw(why.data(), n, err)) return false;
+    refused = ack == kTpAckRefused;
+    err = std::string("TP rank 1 ") + (refused ? "refused" : "failed") + " KV growth to " + std::to_string(positions) +
+          " positions: " + (why.empty() ? "no reason given" : why);
+    return false;
 }
 
 model::Result Session::ensured(int64_t positions) {

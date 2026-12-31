@@ -121,6 +121,7 @@ public:
     int64_t context() const override { return ctx_; }
     model::PeerHooks* peer() const override;
     bool is_tensor_worker() const override { return tp_.is_worker(); }
+    bool is_tensor_leader() const override { return tp_.is_leader(); }
     int run_tensor_worker(std::vector<std::unique_ptr<model::ModelSession>>& sessions) override;
 
     bool tp_active() const { return tp_.active(); }

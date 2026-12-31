@@ -215,6 +215,10 @@ private:
     int fit_ = kMaxChunk;    // the widest buffers the cards had room for in this read
 };
 
+/// The host memory rank 1 of a distributed pair holds at most for what rank 0 may ask back: parked cells and running
+/// states of `running_state_bytes` each. On unified memory it comes out of the same bytes as the KV pool.
+uint64_t tp_worker_cache_bytes(uint64_t running_state_bytes);
+
 class Session final : public model::BatchSession {
 public:
     explicit Session(Mistral5Model& m, int slot_id = 0) : m_(m), g_(m.local_geo()), slot_id_(slot_id) {}
@@ -456,7 +460,10 @@ private:
     void run_head(Work& w, const float* hx, int rows, float* out_logits, int vhead);
 
     // dist_tp_worker.cpp: 2-node TensorComm lockstep worker handlers
-    bool tp_kv_back(int64_t positions, std::string& err);
+    bool tp_kv_back(int64_t positions, bool& refused, std::string& err);
+    /// Rank 0: has rank 1 back the same positions. False with `refused` when rank 1 lacks the room (it backs what it did
+    /// before and serves on), false without it when the pair can no longer run in step.
+    bool tp_peer_kv_back(int64_t positions, bool& refused, std::string& err);
     void tp_kv_trim(int64_t positions);
     bool tp_settle(int64_t pos, std::string& err);
     bool tp_prompt_end(bool release_cached, std::string& err);

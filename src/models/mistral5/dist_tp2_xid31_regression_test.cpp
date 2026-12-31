@@ -1,21 +1,25 @@
 // src/models/mistral5/dist_tp2_xid31_regression_test.cpp - regression suite for >131K multi-slot TP=2 VMM + NCCL CUDA
-// graph capture/replay, PromptBegin peer VRAM negotiation, folded batch_prompt MTP state sync, and sticky-CUDA fail-stop.
+// graph capture/replay, PromptBegin peer VRAM negotiation, folded batch_prompt MTP state sync, and sticky-CUDA fail-stop;
+// a KvBack that only rank 1 refuses, a fatal rank 1 and the pair's teardown with captured collectives alive.
 #include "basalt/core/checkpoint_transfer.hpp"
 #include "basalt/core/conversation_cache.hpp"
 #include "basalt/core/cuda_fatal.hpp"
 #include "basalt/core/device_copy.hpp"
+#include "basalt/core/expert_tier.hpp"
 #include "basalt/core/loader.hpp"
 #include "basalt/core/model_format.hpp"
 #include "models/mistral5/model.hpp"
 
 #include <cuda_runtime.h>
 #include <dlfcn.h>
+#include <signal.h>
 #include <netinet/in.h>
 #include <sys/socket.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -24,6 +28,7 @@
 #include <random>
 #include <sstream>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace m5 = basalt::models::mistral5;
@@ -605,6 +610,151 @@ void run_regression(LoadedHarness& h) {
     }
 }
 
+double seconds_since(std::chrono::steady_clock::time_point t0) {
+    return std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+}
+
+/// Rank 1's process and the socket its control thread answers on.
+struct Worker {
+    pid_t pid = -1;
+    int ctl = -1;
+
+    /// 'R': rank 1's free floor rises past the card, so every growth there is refused as in a full card. 'N': back to
+    /// the floor it started with. Answered once it holds.
+    void ask(char what) const {
+        char got = 0;
+        if (::write(ctl, &what, 1) != 1 || ::read(ctl, &got, 1) != 1 || got != what) die("rank 1's control thread is gone");
+    }
+
+    /// The exit code, or -1 after `limit_s` (the process is killed then) or on a signal.
+    int wait(double limit_s) const {
+        const auto t0 = std::chrono::steady_clock::now();
+        int status = 0;
+        for (;;) {
+            const pid_t r = ::waitpid(pid, &status, WNOHANG);
+            if (r == pid) return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+            if (r < 0) return -1;
+            if (seconds_since(t0) > limit_s) {
+                ::kill(pid, SIGKILL);
+                (void) ::waitpid(pid, &status, 0);
+                return -1;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        }
+    }
+};
+
+Worker spawn_worker(char* self, const std::string& master, const std::string& pack_path, const std::string& dv_path) {
+    int sv[2] = {-1, -1};
+    if (::socketpair(AF_UNIX, SOCK_STREAM, 0, sv) != 0) die("socketpair failed");
+    Worker w;
+    w.pid = ::fork();
+    if (w.pid < 0) die("fork worker failed");
+    if (w.pid == 0) {
+        ::close(sv[0]);
+        const std::string fd = std::to_string(sv[1]);
+        char* const child_argv[] = {
+            self,
+            const_cast<char*>("--worker"),
+            const_cast<char*>(master.c_str()),
+            const_cast<char*>(pack_path.c_str()),
+            const_cast<char*>(dv_path.c_str()),
+            const_cast<char*>(fd.c_str()),
+            nullptr,
+        };
+        ::execv(self, child_argv);
+        std::_Exit(127);
+    }
+    ::close(sv[1]);
+    w.ctl = sv[0];
+    return w;
+}
+
+/// Two running slots' windows side by side, as the server's batch rounds run them.
+void decode_pair(LoadedHarness& h, const std::vector<int32_t>& toks, const int (&ids)[2], int64_t (&pos)[2], int steps,
+                 const char* tag) {
+    basalt::model::ModelSession* peers[2] = {h.sessions[(size_t) ids[0]].get(), h.sessions[(size_t) ids[1]].get()};
+    for (int step = 0; step < steps; ++step) {
+        int32_t win[2][4], picks[2][4];
+        basalt::model::DecodeRequest reqs[2]{};
+        for (int i = 0; i < 2; ++i) {
+            for (int j = 0; j < 4; ++j) win[i][j] = toks[(size_t) (pos[i] + j)];
+            reqs[i].tokens = win[i];
+            reqs[i].n_tokens = 4;
+            reqs[i].pos = pos[i];
+            reqs[i].row_tokens = picks[i];
+        }
+        if (auto r = peers[0]->decode_batch(peers, reqs, 2); !r.ok()) die(std::string(tag) + ": " + r.message);
+        for (int64_t& p : pos) p += 4;
+    }
+}
+
+/// Regression: rank 1 refuses a slot's growth while two others decode. Only that request is refused, both ranks
+/// keep the backing they had, the reserve is never used, and the same request runs once rank 1 has the room.
+void run_kv_refusal(LoadedHarness& h, const Worker& w) {
+    constexpr int V = kVocab;
+    std::vector<int32_t> toks(100000);
+    for (size_t i = 0; i < toks.size(); ++i) toks[i] = (int32_t) ((i * 37 + 11) % V);
+    const int run[2] = {0, 1};
+    int64_t pos[2] = {3000, 5000};
+    for (int i = 0; i < 2; ++i) {
+        auto* s = h.sessions[(size_t) run[i]].get();
+        fast_jump_slot(s, toks, pos[i], "kv_refusal runner");
+        if (auto r = s->kv_back(pos[i] + 2048); !r.ok()) die("kv_refusal runner kv_back: " + r.message);
+    }
+    auto* grown = h.sessions[2].get();   // holds a conversation already
+    auto* fresh = h.sessions[6].get();   // backs nothing yet
+    int64_t grown_pos = 2048;
+    fast_jump_slot(grown, toks, grown_pos, "kv_refusal s2");
+    if (auto r = grown->kv_back(grown_pos + 1024); !r.ok()) die("kv_refusal s2 kv_back: " + r.message);
+    decode_pair(h, toks, run, pos, 3, "decode before the refusal");
+
+    const auto pool_free = [&] { return h.model.kv_pool().pool.free(); };
+    const uint64_t free_before = pool_free();
+    w.ask('R');
+    const auto refused = [&](basalt::model::ModelSession* s, const char* who) {
+        const auto t0 = std::chrono::steady_clock::now();
+        const basalt::model::Result r = s->kv_back(90000);
+        const double took = seconds_since(t0);
+        std::printf("  kv refusal (%s): %.1f ms: %s\n", who, took * 1e3, r.message.c_str());
+        if (r.status != basalt::model::Status::Refused) die(std::string(who) + ": rank 1's refusal is not a refusal: " + r.message);
+        if (r.message.find("TP rank 1 refused") == std::string::npos || r.message.find("stays free") == std::string::npos)
+            die(std::string(who) + ": the refusal lost rank 1's reason: " + r.message);
+        if (pool_free() != free_before) die(std::string(who) + ": rank 0 kept cells rank 1 does not back");
+        if (took > 5.0) die(std::string(who) + ": the refusal took too long");
+    };
+    for (int round = 0; round < 3; ++round) {
+        refused(grown, "a slot with a conversation");
+        refused(fresh, "an empty slot");
+        decode_pair(h, toks, run, pos, 4, "decode beside a refused slot");
+    }
+    // the refused slot itself still holds its conversation
+    {
+        int32_t pick = 0;
+        basalt::model::DecodeRequest dr{};
+        dr.tokens = &toks[(size_t) grown_pos];
+        dr.n_tokens = 1;
+        dr.pos = grown_pos++;
+        dr.next_token = &pick;
+        if (auto r = grown->decode_window(dr); !r.ok()) die("the refused slot lost its conversation: " + r.message);
+    }
+    w.ask('N');
+    for (basalt::model::ModelSession* s : {grown, fresh})
+        if (auto r = s->kv_back(90000); !r.ok()) die("kv_back once rank 1 has room: " + r.message);
+    if (pool_free() >= free_before) die("the growth after the refusal took nothing from the pool");
+    {
+        basalt::model::PrefillRequest pr{};
+        pr.tokens = toks.data() + grown_pos;
+        pr.n_tokens = 4096;
+        pr.pos = grown_pos;
+        if (auto r = grown->prefill_chunk(pr); !r.ok()) die("prefill after the refusal: " + r.message);
+        grown_pos += 4096;
+        const int both[2] = {0, 2};
+        int64_t at[2] = {pos[0], grown_pos};
+        decode_pair(h, toks, both, at, 4, "decode after the refusal");
+    }
+}
+
 void configure_loopback_nccl(const char* hostid) {
     ::setenv("BASALT_TP_BACKEND", "nccl", 1);
     ::setenv("NCCL_HOSTID", hostid, 1);
@@ -612,6 +762,52 @@ void configure_loopback_nccl(const char* hostid) {
     ::setenv("NCCL_SHM_DISABLE", "1", 1);
     ::setenv("NCCL_IB_DISABLE", "1", 1);
     ::setenv("NCCL_SOCKET_IFNAME", "lo", 1);
+}
+
+void set_leader_env(const std::string& master) {
+    ::setenv("BASALT_TP_SIZE", "2", 1);
+    ::setenv("BASALT_TP_RANK", "0", 1);
+    ::setenv("BASALT_TP_MASTER", master.c_str(), 1);
+    configure_loopback_nccl("xid31_reg_rank0");
+}
+
+/// A KvBack rank 1 fails rather than refuses: it answers so with its reason and is gone at once, its captured collectives
+/// alive, and rank 0's next call to it is an error, not a wait.
+void run_fatal_peer(char* self, const std::string& pack_path, const std::string& dv_path) {
+    const std::string master = "127.0.0.1:" + std::to_string(pick_free_port());
+    const Worker w = spawn_worker(self, master, pack_path, dv_path);
+    set_leader_env(master);
+    auto h = load_harness(pack_path, dv_path);
+    std::vector<int32_t> toks(8192);
+    for (size_t i = 0; i < toks.size(); ++i) toks[i] = (int32_t) ((i * 37 + 11) % kVocab);
+    const int run[2] = {0, 1};
+    int64_t pos[2] = {600, 700};
+    for (int i = 0; i < 2; ++i) fast_jump_slot(h->sessions[(size_t) run[i]].get(), toks, pos[i], "fatal peer");
+    decode_pair(*h, toks, run, pos, 3, "fatal peer decode");
+
+    const auto t0 = std::chrono::steady_clock::now();
+    m5::TpHeader bad{};
+    bad.op = (uint8_t) m5::TpOp::KvBack;
+    bad.slot = 2;
+    bad.pos = h->model.context() + 1;
+    uint8_t ack = m5::kTpAckOk;
+    uint16_t n = 0;
+    std::string err;
+    if (!h->model.tp_comm().send_raw(&bad, sizeof(bad), err) || !h->model.tp_comm().recv_raw(&ack, 1, err) ||
+        !h->model.tp_comm().recv_raw(&n, sizeof(n), err) || n > m5::kTpReasonMax)
+        die("fatal peer answer: " + err);
+    std::string why((size_t) n, '\0');
+    if (n == 0 || !h->model.tp_comm().recv_raw(why.data(), n, err)) die("fatal peer reason: " + err);
+    if (ack != m5::kTpAckFailed || why.find("past the context") == std::string::npos) die("fatal peer said: " + why);
+    const int code = w.wait(10.0);
+    const double gone = seconds_since(t0);
+    if (code != 1) die("a failed rank 1 did not end at once (exit " + std::to_string(code) + ")");
+    const basalt::model::Result r = h->sessions[2]->kv_back(4096);
+    const double told = seconds_since(t0);
+    if (r.ok() || r.status == basalt::model::Status::Refused) die("rank 0 did not see that rank 1 is gone: " + r.message);
+    std::printf("  fatal rank 1: gone after %.2f s, rank 0 told after %.2f s: %s\n", gone, told, r.message.c_str());
+    std::fflush(stdout);
+    std::_Exit(0);
 }
 
 }  // namespace
@@ -622,14 +818,23 @@ int main(int argc, char** argv) {
         m5::Mistral5Model m;
         return 0;
     }
-    if (argc == 5 && std::string(argv[1]) == "--worker") {
+    if (argc == 4 && std::string(argv[1]) == "--fatal-peer") run_fatal_peer(argv[0], argv[2], argv[3]);
+    if (argc == 6 && std::string(argv[1]) == "--worker") {
         ::setenv("BASALT_TP_SIZE", "2", 1);
         ::setenv("BASALT_TP_RANK", "1", 1);
         ::setenv("BASALT_TP_MASTER", argv[2], 1);
         configure_loopback_nccl("xid31_reg_rank1");
         auto hw = load_harness(argv[3], argv[4]);
+        // Rank 0 asks only between ops, while the loop below waits on its control socket.
+        std::thread([tier = hw->model.tier(), ctl = std::atoi(argv[5])] {
+            char what = 0;
+            while (::read(ctl, &what, 1) == 1) {
+                tier->set_free_floor(what == 'R' ? (int64_t) 1 << 30 : -1);
+                if (::write(ctl, &what, 1) != 1) return;
+            }
+        }).detach();
         const int rc = hw->model.run_tensor_worker(hw->sessions);
-        cudaDeviceSynchronize();
+        hw.reset();   // the pair's own teardown, its captured collectives alive until then
         std::fflush(stdout);
         std::fflush(stderr);
         std::_Exit(rc);
@@ -669,41 +874,39 @@ int main(int argc, char** argv) {
 
     const std::string pack_path = build_nano_geometry_pack();
     const std::string dv_path = build_draft_vocab_file();
-    const uint16_t port = pick_free_port();
-    const std::string master = "127.0.0.1:" + std::to_string(port);
-    const pid_t pid = ::fork();
-    if (pid < 0) die("fork worker failed");
-    if (pid == 0) {
-        char* const child_argv[] = {
-            argv[0],
-            const_cast<char*>("--worker"),
-            const_cast<char*>(master.c_str()),
-            const_cast<char*>(pack_path.c_str()),
-            const_cast<char*>(dv_path.c_str()),
-            nullptr,
-        };
-        ::execv(argv[0], child_argv);
-        std::_Exit(127);
+    {
+        const pid_t fpid = ::fork();
+        if (fpid < 0) die("fork fatal-peer failed");
+        if (fpid == 0) {
+            char* const cargv[] = {argv[0], const_cast<char*>("--fatal-peer"), const_cast<char*>(pack_path.c_str()),
+                                   const_cast<char*>(dv_path.c_str()), nullptr};
+            ::execv(argv[0], cargv);
+            std::_Exit(127);
+        }
+        int fstatus = 0;
+        if (::waitpid(fpid, &fstatus, 0) < 0 || !WIFEXITED(fstatus) || WEXITSTATUS(fstatus) != 0)
+            die("the fatal rank 1 pass failed");
     }
 
-    ::setenv("BASALT_TP_SIZE", "2", 1);
-    ::setenv("BASALT_TP_RANK", "0", 1);
-    ::setenv("BASALT_TP_MASTER", master.c_str(), 1);
-    configure_loopback_nccl("xid31_reg_rank0");
+    const std::string master = "127.0.0.1:" + std::to_string(pick_free_port());
+    const Worker w = spawn_worker(argv[0], master, pack_path, dv_path);
+    set_leader_env(master);
     auto h0 = load_harness(pack_path, dv_path);
+    run_kv_refusal(*h0, w);
+    for (auto& s : h0->sessions) s->kv_trim(0);
     run_regression(*h0);
-    cudaDeviceSynchronize();
-    {
-        m5::TpHeader q{};
-        q.op = (uint8_t) m5::TpOp::Quit;
-        (void) h0->model.tp_send(q, nullptr, 0, true);
-    }
-    int status = 0;
-    if (::waitpid(pid, &status, 0) < 0 || !WIFEXITED(status) || WEXITSTATUS(status) != 0)
-        die("TP=2 rank 1 worker exited abnormally");
+    // The end of a pair whose windows captured collectives: ncclCommDestroy waits for every graph that uses its communicator,
+    // so a teardown that closes the link first never returns (the 300 s commDestroySync wedge).
+    const auto t0 = std::chrono::steady_clock::now();
+    ::alarm(60);
+    h0.reset();
+    ::alarm(0);
+    const double own = seconds_since(t0);
+    if (w.wait(30.0) != 0) die("TP=2 rank 1 worker exited abnormally or hung in its teardown");
+    std::printf("  teardown with captured collectives: rank 0 %.2f s, rank 1 %.2f s\n", own, seconds_since(t0));
     ::unlink(pack_path.c_str());
     ::unlink(dv_path.c_str());
-    std::printf("mistral5_dist_tp2_xid31_regression: PASSED (fail-stop + >157K VMM/NCCL-graph/MTP-sync/CopyCells)\n");
+    std::printf("mistral5_dist_tp2_xid31_regression: PASSED (fail-stop + rank 1 KV refusal + fatal rank 1 + teardown + >157K VMM/NCCL-graph/MTP-sync/CopyCells)\n");
     std::fflush(stdout);
     std::_Exit(0);
 }

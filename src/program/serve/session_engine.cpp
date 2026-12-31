@@ -231,9 +231,21 @@ int run_session(CommonOptions& o, basalt::core::ModelFile& file, const basalt::m
     std::string err;
     SessionRuntime runtime(o, file, err, started);
     const basalt::core::GpuLeftRunningExit left_running;
+    // Rank 0 of a tensor pair ending on an error (a return or an exception): rank 1 may be gone or inside a collective this
+    // rank never joins, so the teardown could wait forever. left_running ends the process and the pair restarts together.
+    struct PairFailStop {
+        bool armed;
+        ~PairFailStop() {
+            if (!armed) return;
+            basalt::log::error("basalt serve", "tensor-parallel rank 0 failed: ending without the CUDA/NCCL teardown");
+            basalt::core::gpu_left_running().store(true);
+        }
+    } pair{started.model->is_tensor_leader()};
     runtime.pre_ = adapter.pretokenizer();
     runtime.pres_ = adapter.pretokenizers();
-    return runtime.execute();
+    const int code = runtime.execute();
+    if (code == 0) pair.armed = false;
+    return code;
 }
 
 }  // namespace basalt::program::serve

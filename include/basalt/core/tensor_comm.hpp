@@ -5,6 +5,7 @@
 
 #include <cuda_runtime.h>
 
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -47,6 +48,8 @@ public:
     /// TCP control channel (`TCP_NODELAY`) between Rank 0 and Rank 1 for deterministic lockstep session commands.
     bool send_raw(const void* data, size_t bytes, std::string& err);
     bool recv_raw(void* data, size_t bytes, std::string& err);
+    /// Bounds every later recv_raw; zero waits forever (the default).
+    void set_recv_timeout(std::chrono::milliseconds t);
 
     /// In-place elementwise sum across all TP ranks on `stream`. Marks `pdl_state().plain = 1` so any subsequent
     /// `launch_pdl` kernel waits for the collective to complete before reading `buf`. Throws `std::runtime_error` on error.

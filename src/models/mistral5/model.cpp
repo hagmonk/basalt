@@ -47,6 +47,7 @@ namespace {
 // What the start takes after the plan beside the KV pool and the shared scratch (the experts' hand-off, the kernel modules
 // a first window loads): the pool's first pages map after it, above the VRAM reserve.
 constexpr uint64_t kModuleRoom = 256ull << 20;
+constexpr uint64_t kTpGraphRoom = 2ull << 30;   // a TP=2 rank's captured decode, draft and batch windows
 // The tier's admission constants and kLayerSlotWeights live in pack.hpp so ExpertTier and TpExpertStore share them.
 
 bool automatic_placement(const model::LoadRequest& req) {
@@ -204,12 +205,16 @@ Mistral5Model::~Mistral5Model() {
     if (tp_.is_leader()) {
         TpHeader q{};
         q.op = (uint8_t) TpOp::Quit;
+        tp_.set_recv_timeout(std::chrono::seconds(5));   // a rank 1 that hangs must not hold rank 0's end
         (void) tp_send(q, nullptr, 0, true);
     }
-    tp_side_.close();
-    tp_.close();
+    // Captured windows hold references to the communicators their collectives run on, and ncclCommDestroy waits until the
+    // last such graph is gone (commDestroySync: localPersistentRefs): the graphs go first, or the close never returns.
+    // The sessions, whose own graphs do the same, are gone already.
     batch_[0].reset();
     prompt_.reset();
+    tp_side_.close();
+    tp_.close();
     for (cudaEvent_t e : {fork_ev_[0], join_ev_[0]})
         if (e) cudaEventDestroy(e);
     if (side_[0]) cudaStreamDestroy(side_[0]);
@@ -1308,12 +1313,22 @@ model::Result Mistral5Model::attach(const model::LoadRequest& req, std::vector<s
         if (!have_mem) (void) cudaGetLastError();
         uint64_t target_kv_budget = kv_min_budget_;
         if (have_mem) {
-            uint64_t tp_cushion = tp_cfg_.active() ? (6ull << 30) : 0ull;
+            // Unified memory: what rank 1 mirrors in host memory (parked cells, running states) and what the captured
+            // windows take come out of the same free bytes as the KV cells.
+            uint64_t tp_cushion = 0;
+            if (tp_cfg_.active()) {
+                core::RunningState st;
+                static_cast<const Session*>(sessions.front().get())->running_view(st);
+                tp_cushion = tp_worker_cache_bytes(st.regions_bytes()) + kTpGraphRoom;
+            }
             if (const char* e = std::getenv("MISTRAL5_KV_CUSHION_MIB")) {
                 const long long v = std::atoll(e);
                 tp_cushion = v > 0 ? (uint64_t) v * kMiB : 0ull;
             }
-            const uint64_t keep = (uint64_t) reserve_mib_ * kMiB + prompt_reserve_bytes_ + kModuleRoom + tp_cushion;
+            // Growth stops at the tier's free floor, which unified memory raises above the reserve: a budget that counts
+            // on less promises cells the card then refuses.
+            const uint64_t floor = std::max<uint64_t>((uint64_t) reserve_mib_ * kMiB, tp_cfg_.active() && tier_ ? tier_->free_floor() : 0ull);
+            const uint64_t keep = floor + prompt_reserve_bytes_ + kModuleRoom + tp_cushion;
             const uint64_t room = free_b > keep ? free_b - keep : 0;
             const uint64_t per_pos = cell_bytes(g, kv_, mtp_);
             const uint64_t per_slot_state = slot_bytes(g, mtp_, verify_rows_);
