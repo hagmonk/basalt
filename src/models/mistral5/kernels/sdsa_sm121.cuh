@@ -171,10 +171,13 @@ attend_rows_fp8_e4m3_mxfp8_kernel(const float* __restrict__ q, int64_t ld_q, con
         am0 = fmaxf(am0, __shfl_xor_sync(0xffffffffu, am0, 2));
         am1 = fmaxf(am1, __shfl_xor_sync(0xffffffffu, am1, 1));
         am1 = fmaxf(am1, __shfl_xor_sync(0xffffffffu, am1, 2));
+        // Bound the reciprocal away from FLT_MAX overflow on subnormal tiles far below the running
+        // softmax max so 0 * inv cannot produce NaN (matching kTcMinAmax in sdsa_attend_tc.cuh).
+        constexpr float kSm121MinAmax = 0x1p-119f;
         qs0 = am0 * (scale / 448.f);
         qs1 = am1 * (scale / 448.f);
-        const float iq0 = am0 > 0.f ? (448.f / am0) : 0.f;
-        const float iq1 = am1 > 0.f ? (448.f / am1) : 0.f;
+        const float iq0 = am0 >= kSm121MinAmax ? (448.f / am0) : 0.f;
+        const float iq1 = am1 >= kSm121MinAmax ? (448.f / am1) : 0.f;
 #pragma unroll
         for (int ks = 0; ks < 4; ++ks) {
             const int d0 = grp * 128 + ks * 32 + 4 * t;
@@ -240,8 +243,8 @@ attend_rows_fp8_e4m3_mxfp8_kernel(const float* __restrict__ q, int64_t ld_q, con
                 am_p0 = fmaxf(am_p0, __shfl_xor_sync(0xffffffffu, am_p0, o2));
                 am_p1 = fmaxf(am_p1, __shfl_xor_sync(0xffffffffu, am_p1, o2));
             }
-            const float inv_p0 = am_p0 > 0.f ? (448.f / am_p0) : 0.f;
-            const float inv_p1 = am_p1 > 0.f ? (448.f / am_p1) : 0.f;
+            const float inv_p0 = am_p0 >= kSm121MinAmax ? (448.f / am_p0) : 0.f;
+            const float inv_p1 = am_p1 >= kSm121MinAmax ? (448.f / am_p1) : 0.f;
             sm.p[0][h][kp + 0] = (uint8_t) __nv_cvt_float_to_fp8(p0a * inv_p0, __NV_SATFINITE, __NV_E4M3);
             sm.p[0][h][kp + 1] = (uint8_t) __nv_cvt_float_to_fp8(p0b * inv_p0, __NV_SATFINITE, __NV_E4M3);
             sm.p[1][h][kp + 0] = (uint8_t) __nv_cvt_float_to_fp8(p1a * inv_p1, __NV_SATFINITE, __NV_E4M3);
